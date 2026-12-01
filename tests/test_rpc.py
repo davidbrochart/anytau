@@ -5,8 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from typer.testing import CliRunner
 
+from conftest import invoke_cli
 from pi_event_helpers import assistant_done, assistant_start, text_delta
 from tau_agent import AssistantMessage, Usage, UserMessage
 from tau_agent.session import (
@@ -32,7 +32,7 @@ from tau_coding.provider_config import ProviderModelMetadata
 from tau_coding.rpc import RpcServer
 
 
-async def _session(tmp_path: Path, provider: FakeProvider) -> CodingSession:
+async def _session(task_group, tmp_path: Path, provider: FakeProvider) -> CodingSession:
     return await CodingSession.load(
         CodingSessionConfig(
             provider=provider,
@@ -40,12 +40,13 @@ async def _session(tmp_path: Path, provider: FakeProvider) -> CodingSession:
             system="You are Tau.",
             storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
 
 @pytest.mark.anyio
-async def test_rpc_streams_correlated_response_and_events(tmp_path: Path) -> None:
+async def test_rpc_streams_correlated_response_and_events(task_group, tmp_path: Path) -> None:
     provider = FakeProvider(
         [
             [
@@ -55,7 +56,7 @@ async def test_rpc_streams_correlated_response_and_events(tmp_path: Path) -> Non
             ]
         ]
     )
-    session = await _session(tmp_path, provider)
+    session = await _session(task_group, tmp_path, provider)
     stdin = StringIO('{"id":"one","type":"prompt","message":"hi"}\n')
     stdout = StringIO()
 
@@ -73,8 +74,8 @@ async def test_rpc_streams_correlated_response_and_events(tmp_path: Path) -> Non
 
 
 @pytest.mark.anyio
-async def test_rpc_state_matches_pi_frontend_contract(tmp_path: Path) -> None:
-    session = await _session(tmp_path, FakeProvider([]))
+async def test_rpc_state_matches_pi_frontend_contract(task_group, tmp_path: Path) -> None:
+    session = await _session(task_group, tmp_path, FakeProvider([]))
     stdin = StringIO(
         '{"id":"state","type":"get_state"}\n'
         '{"id":"models","type":"get_available_models"}\n'
@@ -112,7 +113,7 @@ async def test_rpc_state_matches_pi_frontend_contract(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_rpc_set_session_name_persists_rename(tmp_path: Path) -> None:
+async def test_rpc_set_session_name_persists_rename(task_group, tmp_path: Path) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake", title="Old name")
     session = await CodingSession.load(
@@ -124,7 +125,8 @@ async def test_rpc_set_session_name_persists_rename(tmp_path: Path) -> None:
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
     stdin = StringIO('{"id":"rename","type":"set_session_name","name":"New name"}\n')
     stdout = StringIO()
@@ -144,7 +146,7 @@ async def test_rpc_set_session_name_persists_rename(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_rpc_model_shape_uses_catalog_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     provider_config = OpenAICompatibleProviderConfig(
@@ -176,7 +178,8 @@ async def test_rpc_model_shape_uses_catalog_metadata(
                 default_provider="local", providers=(provider_config,)
             ),
             runtime_provider_config=provider_config,
-        )
+        ),
+        task_group=task_group,
     )
     stdin = StringIO('{"id":"state","type":"get_state"}\n')
     stdout = StringIO()
@@ -199,7 +202,7 @@ async def test_rpc_model_shape_uses_catalog_metadata(
 
 
 @pytest.mark.anyio
-async def test_rpc_session_inspection_matches_pi_shapes(tmp_path: Path) -> None:
+async def test_rpc_session_inspection_matches_pi_shapes(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     user = MessageEntry(message=UserMessage(content="question"))
     assistant = MessageEntry(
@@ -232,7 +235,8 @@ async def test_rpc_session_inspection_matches_pi_shapes(tmp_path: Path) -> None:
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
     stdin = StringIO(
         '{"id":"entries","type":"get_entries"}\n'
@@ -273,7 +277,9 @@ async def test_rpc_session_inspection_matches_pi_shapes(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_rpc_projects_custom_message_entry_with_pi_wire_names(tmp_path: Path) -> None:
+async def test_rpc_projects_custom_message_entry_with_pi_wire_names(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     entry = CustomMessageEntry(
         id="custom",
@@ -291,7 +297,8 @@ async def test_rpc_projects_custom_message_entry_with_pi_wire_names(tmp_path: Pa
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
     stdin = StringIO('{"id":"entries","type":"get_entries"}\n')
     stdout = StringIO()
@@ -313,7 +320,9 @@ async def test_rpc_projects_custom_message_entry_with_pi_wire_names(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_rpc_compaction_returns_canonical_summary_and_boundary(tmp_path: Path) -> None:
+async def test_rpc_compaction_returns_canonical_summary_and_boundary(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     parent_id: str | None = None
     original_ids: list[str] = []
@@ -351,7 +360,8 @@ async def test_rpc_compaction_returns_canonical_summary_and_boundary(tmp_path: P
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
     stdin = StringIO('{"id":"compact","type":"compact"}\n{"id":"entries","type":"get_entries"}\n')
     stdout = StringIO()
@@ -388,7 +398,9 @@ async def test_rpc_compaction_returns_canonical_summary_and_boundary(tmp_path: P
 
 
 @pytest.mark.anyio
-async def test_rpc_projects_legacy_compaction_without_id_list_bridge(tmp_path: Path) -> None:
+async def test_rpc_projects_legacy_compaction_without_id_list_bridge(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     await storage.append(MessageEntry(id="user", message=UserMessage(content="hi")))
     await storage.append(
@@ -399,7 +411,7 @@ async def test_rpc_projects_legacy_compaction_without_id_list_bridge(tmp_path: P
             replaces_entry_ids=["user"],
         )
     )
-    session = await _session(tmp_path, FakeProvider([]))
+    session = await _session(task_group, tmp_path, FakeProvider([]))
     stdout = StringIO()
 
     await RpcServer(
@@ -415,8 +427,8 @@ async def test_rpc_projects_legacy_compaction_without_id_list_bridge(tmp_path: P
 
 
 @pytest.mark.anyio
-async def test_rpc_auto_compaction_control_updates_pi_state(tmp_path: Path) -> None:
-    session = await _session(tmp_path, FakeProvider([]))
+async def test_rpc_auto_compaction_control_updates_pi_state(task_group, tmp_path: Path) -> None:
+    session = await _session(task_group, tmp_path, FakeProvider([]))
     stdin = StringIO(
         '{"id":"set","type":"set_auto_compaction","enabled":false}\n'
         '{"id":"state","type":"get_state"}\n'
@@ -431,8 +443,8 @@ async def test_rpc_auto_compaction_control_updates_pi_state(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
-async def test_rpc_direct_bash_matches_pi_result_shape(tmp_path: Path) -> None:
-    session = await _session(tmp_path, FakeProvider([]))
+async def test_rpc_direct_bash_matches_pi_result_shape(task_group, tmp_path: Path) -> None:
+    session = await _session(task_group, tmp_path, FakeProvider([]))
     stdin = StringIO('{"id":"bash","type":"bash","command":"printf ok"}\n')
     stdout = StringIO()
 
@@ -448,8 +460,8 @@ async def test_rpc_direct_bash_matches_pi_result_shape(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_rpc_reports_bad_records_and_continues(tmp_path: Path) -> None:
-    session = await _session(tmp_path, FakeProvider([]))
+async def test_rpc_reports_bad_records_and_continues(task_group, tmp_path: Path) -> None:
+    session = await _session(task_group, tmp_path, FakeProvider([]))
     stdin = StringIO('not-json\n{"id":2,"type":"get_state"}\n')
     stdout = StringIO()
 
@@ -478,7 +490,7 @@ def test_rpc_mode_never_dispatches_utility_commands(
     monkeypatch.setattr(cli_module, "_run_export_cli", lambda args: called.append("export"))
     monkeypatch.setattr(cli_module, "update_command", lambda: called.append("update"))
 
-    result = CliRunner().invoke(cli_module.app, ["--mode", "rpc", command])
+    result = invoke_cli(cli_module.app, ["--mode", "rpc", command])
 
     assert result.exit_code == 2
     assert called == []
@@ -493,7 +505,7 @@ def test_cli_routes_rpc_mode_without_a_prompt(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(cli_module, "run_openai_rpc_mode", fake_run)
 
-    result = CliRunner().invoke(cli_module.app, ["--mode", "rpc"])
+    result = invoke_cli(cli_module.app, ["--mode", "rpc"])
 
     assert result.exit_code == 0
     assert called is True
@@ -571,8 +583,8 @@ async def test_rpc_failed_model_change_does_not_mutate_session() -> None:
 
 
 @pytest.mark.anyio
-async def test_rpc_splits_only_on_lf_and_accepts_crlf(tmp_path: Path) -> None:
-    session = await _session(tmp_path, FakeProvider([]))
+async def test_rpc_splits_only_on_lf_and_accepts_crlf(task_group, tmp_path: Path) -> None:
+    session = await _session(task_group, tmp_path, FakeProvider([]))
     separator = chr(0x2028)
     stdin = StringIO(f'{{"id":"a{separator}b","type":"get_state"}}\r\n')
     stdout = StringIO()

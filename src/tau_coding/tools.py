@@ -9,17 +9,20 @@ filesystem/shell behavior outside the reusable `tau_agent` package.
 
 from __future__ import annotations
 
-import asyncio
 import difflib
 import json
 import os
 import signal
+import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
-from typing import Any
+
+import anyio
+from anyio.abc import Process
+from anyio.lowlevel import RunVar
 
 from tau_agent.messages import ImageContent, TextContent
 from tau_agent.tools import (
@@ -168,7 +171,7 @@ class ToolDefinition:
         )
 
 
-_file_locks: dict[Path, asyncio.Lock] = {}
+_file_locks = RunVar[dict[Path, anyio.Lock] | None]("file locks", default=None)
 
 
 def _validate_local_read_path(path: Path) -> None:
@@ -312,7 +315,7 @@ def create_read_tool_definition(
                         "to a vision-capable model"
                     ),
                 )
-            processed = await asyncio.to_thread(process_image, data, source_mime_type)
+            processed = await anyio.to_thread.run_sync(process_image, data, source_mime_type)
             image_details: dict[str, JSONValue] = {
                 "path": str(path),
                 "source_mime_type": source_mime_type,
@@ -685,25 +688,18 @@ def create_bash_tool_definition(
             raise ToolInputError("Command cancelled")
 
         start = monotonic()
-        if os.name == "posix":
-            process = await asyncio.create_subprocess_shell(
-                shell_command,
-                cwd=root,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
-                executable="bash" if prefix else None,
-            )
-        else:
-            process = await asyncio.create_subprocess_shell(
-                shell_command,
-                cwd=root,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-        output_bytes, _stderr, timed_out, cancelled = await _communicate_with_cancellation(
+        command_line: str | list[str] = shell_command
+        if os.name == "posix" and prefix:
+            command_line = ["bash", "-c", shell_command]
+        process = await anyio.open_process(
+            command_line,
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=os.name == "posix",
+        )
+        output_bytes, timed_out, cancelled = await _communicate_with_cancellation(
             process,
             timeout=timeout,
             signal=signal,
@@ -829,51 +825,53 @@ def append_status_block(text: str, status: str) -> str:
 
 
 async def _communicate_with_cancellation(
-    process: asyncio.subprocess.Process,
+    process: Process,
     *,
     timeout: float | None,
     signal: ToolCancellationToken | None,
-) -> tuple[bytes, bytes | None, bool, bool]:
-    communicate = asyncio.create_task(process.communicate())
-    cancel_watch: asyncio.Task[None] | None = None
+) -> tuple[bytes, bool, bool]:
+    output = bytearray()
+    done = anyio.Event()
+    cancelled = False
+    output_drained = anyio.Event()
+
+    async def read_output() -> None:
+        assert process.stdout is not None
+        async for chunk in process.stdout:
+            output.extend(chunk)
+        await process.wait()
+        output_drained.set()
+        done.set()
+
+    async def watch_cancellation(token: ToolCancellationToken) -> None:
+        nonlocal cancelled
+        await _wait_for_cancel(token)
+        cancelled = True
+        done.set()
+
     try:
-        wait_for: set[asyncio.Task[Any]] = {communicate}
-        if signal is not None:
-            cancel_watch = asyncio.create_task(_wait_for_cancel(signal))
-            wait_for.add(cancel_watch)
-
-        done, _pending = await asyncio.wait(
-            wait_for,
-            timeout=timeout,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if communicate in done:
-            output_bytes, stderr = communicate.result()
-            return output_bytes, stderr, False, False
-
-        cancelled = cancel_watch is not None and cancel_watch in done
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(read_output)
+            if signal is not None:
+                tasks.start_soon(watch_cancellation, signal)
+            with anyio.move_on_after(timeout) as deadline:
+                await done.wait()
+            if deadline.cancelled_caught or cancelled:
+                _kill_process_tree(process)
+                await output_drained.wait()
+            tasks.cancel_scope.cancel()
+    except BaseException:
         _kill_process_tree(process)
-        try:
-            output_bytes, stderr = await communicate
-        except asyncio.CancelledError:
-            output_bytes = b""
-            stderr_result: bytes | None = None
-        else:
-            stderr_result = stderr
-        return output_bytes, stderr_result, not cancelled, cancelled
-    except asyncio.CancelledError:
-        _kill_process_tree(process)
-        if not communicate.done():
-            communicate.cancel()
         raise
     finally:
-        if cancel_watch is not None:
-            cancel_watch.cancel()
+        with anyio.CancelScope(shield=True):
+            await process.aclose()
+    return bytes(output), deadline.cancelled_caught, cancelled and not deadline.cancelled_caught
 
 
 async def _wait_for_cancel(signal: ToolCancellationToken) -> None:
     while not signal.is_cancelled():
-        await asyncio.sleep(0.05)
+        await anyio.sleep(0.05)
 
 
 def truncate_head(
@@ -1247,7 +1245,7 @@ def _base64_text(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
-def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
+def _kill_process_tree(process: Process) -> None:
     if os.name == "posix":
         # `getattr` keeps mypy happy on the Windows stubs (see issue #513).
         killpg = getattr(os, "killpg")  # noqa: B009
@@ -1278,10 +1276,14 @@ def _write_temp_output(output: str) -> str:
 class _FileLockContext:
     def __init__(self, path: Path) -> None:
         self._path = path.resolve()
-        self._lock: asyncio.Lock | None = None
+        self._lock: anyio.Lock | None = None
 
     async def __aenter__(self) -> None:
-        lock = _file_locks.setdefault(self._path, asyncio.Lock())
+        locks = _file_locks.get()
+        if locks is None:
+            locks = {}
+            _file_locks.set(locks)
+        lock = locks.setdefault(self._path, anyio.Lock())
         self._lock = lock
         await lock.acquire()
 

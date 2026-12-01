@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 import webbrowser
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 from urllib.parse import urlencode
 
-import httpx
+import httpx2
 
 from tau_ai.http import create_async_client
 from tau_coding.credentials import OAuthCredential
 from tau_coding.oauth import (
     OAuthError,
+    _race_authorization_input,
     _start_local_oauth_server,
     create_pkce_pair,
     oauth_credential_is_expired,
@@ -50,7 +50,7 @@ async def login_anthropic(
     on_manual_code_input: Callable[[], Awaitable[str]] | None = None,
     on_progress: Callable[[str], None] | None = None,
     open_browser: bool = True,
-    client: httpx.AsyncClient | None = None,
+    client: httpx2.AsyncClient | None = None,
 ) -> OAuthCredential:
     """Run Anthropic's authorization-code + PKCE login flow."""
     verifier, challenge = create_pkce_pair()
@@ -84,7 +84,7 @@ async def login_anthropic(
         webbrowser.open(url)
 
     try:
-        value = await _wait_for_input(server, on_manual_code_input)
+        value = await _race_authorization_input(server, on_manual_code_input)
         if value is None:
             value = await on_prompt(
                 OAuthPrompt(
@@ -118,7 +118,7 @@ async def login_anthropic(
 async def refresh_anthropic_token(
     refresh_token: str,
     *,
-    client: httpx.AsyncClient | None = None,
+    client: httpx2.AsyncClient | None = None,
 ) -> OAuthCredential:
     """Refresh Anthropic OAuth credentials."""
     return await _anthropic_token_request(
@@ -136,7 +136,7 @@ async def refresh_anthropic_token(
 async def _anthropic_token_request(
     data: dict[str, str],
     *,
-    client: httpx.AsyncClient | None,
+    client: httpx2.AsyncClient | None,
     action: str,
     previous_refresh: str | None = None,
 ) -> OAuthCredential:
@@ -174,7 +174,7 @@ async def _anthropic_token_request(
     )
 
 
-def _error_detail(response: httpx.Response, *, secrets: Iterable[str] = ()) -> str:
+def _error_detail(response: httpx2.Response, *, secrets: Iterable[str] = ()) -> str:
     """Summarize a token-endpoint failure body.
 
     The endpoint explains itself ("invalid_grant: Refresh token not found or
@@ -216,29 +216,6 @@ def _error_fields(raw: dict[str, Any]) -> str | None:
     if isinstance(description, str):
         return description
     return None
-
-
-async def _wait_for_input(
-    server: Any,
-    manual_callback: Callable[[], Awaitable[str]] | None,
-) -> str | None:
-    tasks: list[asyncio.Task[str | None]] = []
-    if server is not None:
-        tasks.append(asyncio.create_task(server.wait_for_code()))
-    if manual_callback is not None:
-        tasks.append(asyncio.create_task(_manual_value(manual_callback)))
-    if not tasks:
-        return None
-    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    for task in pending:
-        task.cancel()
-    if server is not None:
-        server.cancel_wait()
-    return next(iter(done)).result()
-
-
-async def _manual_value(callback: Callable[[], Awaitable[str]]) -> str:
-    return await callback()
 
 
 def _required_string(raw: dict[str, Any], name: str, *, action: str) -> str:

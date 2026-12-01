@@ -1,7 +1,5 @@
 """Pi-compatible JSON event stream renderer."""
 
-import typer
-
 from tau_agent.events import MessageEndEvent
 from tau_agent.messages import AssistantMessage
 from tau_coding.events import AutoRetryEndEvent, CodingSessionEvent
@@ -20,7 +18,7 @@ class JsonEventRenderer:
             and event.message.stop_reason == "error"
         ):
             self._failed = True
-        typer.echo(event.model_dump_json(by_alias=True, exclude_none=True))
+        print(event.model_dump_json(by_alias=True, exclude_none=True), flush=True)
 
     def finish(self) -> bool:
         return not self._failed

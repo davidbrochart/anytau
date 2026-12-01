@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
-from asyncio import AbstractEventLoop, get_running_loop
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from inspect import isawaitable
 from os import environ
 from typing import Protocol
-from weakref import WeakKeyDictionary
+
+import anyio
+from anyio.lowlevel import RunVar
 
 from tau_agent.provider import ModelProvider
 from tau_ai.anthropic import AnthropicProvider
@@ -22,6 +22,7 @@ from tau_ai.openai_codex import (
     OpenAICodexProvider,
 )
 from tau_ai.openai_compatible import OpenAICompatibleProvider
+from tau_coding._tasks import cancellation_error
 from tau_coding.codex_version import CodexClientVersionResolver
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
 from tau_coding.extensions.providers import (
@@ -170,10 +171,10 @@ async def _resolve_dynamic_runtime_auth(
             credentials=credentials,
             environment=environment,
         )
-    except asyncio.CancelledError:
+    except anyio.get_cancelled_exc_class():
         # Keep cancellation semantics without retaining an extension-authored
         # cancellation message that could contain credential material.
-        raise asyncio.CancelledError from None
+        raise await cancellation_error() from None
     except _MissingRequiredApiKeyError:
         # Preserve only Tau's exact strategy and host-authored missing-key error.
         if type(provider.auth) is RequiredApiKey:
@@ -425,10 +426,10 @@ class OpenAICodexCredentialResolver:
         return refreshed
 
 
-_REFRESH_LOCKS: MutableMapping[AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
+_REFRESH_LOCKS = RunVar[dict[str, anyio.Lock] | None]("credential refresh locks", default=None)
 
 
-def _refresh_lock(credential_name: str) -> asyncio.Lock:
+def _refresh_lock(credential_name: str) -> anyio.Lock:
     """Return this loop's refresh lock for one stored credential.
 
     Providers rotate the refresh token on use: the old one dies the moment a
@@ -440,15 +441,15 @@ def _refresh_lock(credential_name: str) -> asyncio.Lock:
     race that caused it. Holding this lock across the network call, and
     re-reading the store inside it, keeps a token spent at most once.
 
-    Locks are cached per event loop because ``asyncio.Lock`` binds to the
-    running loop on first contention: a lock cached across loops appears to
-    work — the uncontended path never touches the loop — until two tasks
-    contend it in a later loop and it raises.
+    The lock cache belongs to the current AnyIO run.
     """
-    locks = _REFRESH_LOCKS.setdefault(get_running_loop(), {})
+    locks = _REFRESH_LOCKS.get()
+    if locks is None:
+        locks = {}
+        _REFRESH_LOCKS.set(locks)
     lock = locks.get(credential_name)
     if lock is None:
-        lock = asyncio.Lock()
+        lock = anyio.Lock()
         locks[credential_name] = lock
     return lock
 

@@ -6,11 +6,11 @@ names and provider-specific management concepts stay in backend extensions.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from typing import ClassVar, Literal, cast
 
+import anyio
 from anytext.app import ComposeResult
 from anytext.binding import Binding
 from anytext.containers import Vertical
@@ -23,6 +23,7 @@ from rich.console import Console, ConsoleOptions, RenderResult
 from rich.style import StyleType
 from rich.text import Text
 
+from tau_coding._tasks import BackgroundTask, await_task, start_task, task_done
 from tau_coding.local_backends import (
     LocalAction,
     LocalBackendRegistry,
@@ -214,10 +215,10 @@ class LocalBackendScreen(ModalScreen[None]):
         self._selected_model_id: str | None = None
         self._model_items: tuple[str, ...] = ()
         self._action_items: tuple[tuple[str, str], ...] = ()
-        self._worker: asyncio.Task[None] | None = None
+        self._worker: BackgroundTask[None] | None = None
         self._active_action: LocalAction | None = None
-        self._use_task: asyncio.Task[None] | None = None
-        self._download_watch_task: asyncio.Task[None] | None = None
+        self._use_task: BackgroundTask[None] | None = None
+        self._download_watch_task: BackgroundTask[None] | None = None
         self._progress_unsubscribe: Callable[[], None] | None = None
         self._progress_fraction: float | None = None
         self._closing = False
@@ -258,7 +259,9 @@ class LocalBackendScreen(ModalScreen[None]):
         # Reattach to a server-owned download before probing so refresh output
         # cannot hide its replayed byte progress.
         if self._attach_download_progress():
-            self._download_watch_task = asyncio.create_task(self._watch_download_completion())
+            self._download_watch_task = start_task(
+                self.registry.task_group, self._watch_download_completion()
+            )
         # Opening a backend is an explicit user action, so probe its effective
         # saved/environment/default endpoint immediately. Backends still own
         # which endpoint that means; the generic host never scans. A detached
@@ -273,14 +276,14 @@ class LocalBackendScreen(ModalScreen[None]):
         # from the Actions section after reopening /local.
         if self._active_action is not None and self._active_action != "download_model":
             self.registry.cancel(self.backend_id, self._active_action)
-            if self._worker is not None and not self._worker.done():
+            if self._worker is not None and not task_done(self._worker):
                 self._worker.cancel()
         if self._progress_unsubscribe is not None:
             self._progress_unsubscribe()
             self._progress_unsubscribe = None
-        if self._download_watch_task is not None and not self._download_watch_task.done():
+        if self._download_watch_task is not None and not task_done(self._download_watch_task):
             self._download_watch_task.cancel()
-        if self._use_task is not None and not self._use_task.done():
+        if self._use_task is not None and not task_done(self._use_task):
             self._use_task.cancel()
 
     def _attach_download_progress(self) -> bool:
@@ -306,17 +309,17 @@ class LocalBackendScreen(ModalScreen[None]):
     async def _watch_download_completion(self) -> None:
         try:
             while self.registry.operation_running(self.backend_id, "download_model"):
-                await asyncio.sleep(0.25)
-        except asyncio.CancelledError:
+                await anyio.sleep(0.25)
+        except anyio.get_cancelled_exc_class():
             return
         if self._progress_unsubscribe is not None:
             self._progress_unsubscribe()
             self._progress_unsubscribe = None
         if self._can_update_ui:
             worker = self._worker
-            if worker is not None and not worker.done():
-                with suppress(asyncio.CancelledError):
-                    await asyncio.shield(worker)
+            if worker is not None and not task_done(worker):
+                with suppress(anyio.get_cancelled_exc_class()):
+                    await await_task(worker)
             if self._can_update_ui:
                 self._progress_fraction = None
                 self._start_operation("refresh")
@@ -425,7 +428,7 @@ class LocalBackendScreen(ModalScreen[None]):
     def _open_configure(self) -> None:
         # Do not make users wait for an unavailable default probe before they
         # can enter a custom endpoint.
-        if self._worker is not None and not self._worker.done():
+        if self._worker is not None and not task_done(self._worker):
             self.registry.cancel(self.backend_id, "refresh")
             self._worker.cancel()
         view = self.registry.effective(self.backend_id)
@@ -562,12 +565,12 @@ class LocalBackendScreen(ModalScreen[None]):
                 "warning",
             )
             return
-        if self._worker is not None and not self._worker.done():
+        if self._worker is not None and not task_done(self._worker):
             self._show_message("An operation is already in progress.", "warning")
             return
         self._active_action = action
-        self._worker = asyncio.create_task(
-            self._run_operation(action, values, model_id, confirmation)
+        self._worker = start_task(
+            self.registry.task_group, self._run_operation(action, values, model_id, confirmation)
         )
 
     def _confirm_cancel_download(self) -> None:
@@ -658,7 +661,7 @@ class LocalBackendScreen(ModalScreen[None]):
                 )
             else:
                 result = LocalOperationResult(message="Unsupported action.")
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             self._active_action = None
             return
         except Exception as exc:  # noqa: BLE001 - host keeps modal alive
@@ -755,10 +758,10 @@ class LocalBackendScreen(ModalScreen[None]):
         if not self._is_idle():
             self._show_message("Tau must be idle before switching models.", "warning")
             return
-        if self._worker is not None and not self._worker.done():
+        if self._worker is not None and not task_done(self._worker):
             self._show_message("An operation is already in progress.", "warning")
             return
-        if self._use_task is not None and not self._use_task.done():
+        if self._use_task is not None and not task_done(self._use_task):
             self._show_message("A model switch is already in progress.", "warning")
             return
         if self.on_use is None:
@@ -773,12 +776,12 @@ class LocalBackendScreen(ModalScreen[None]):
             return
         result = self.on_use(view.backend.provider_id, model_id)
         if result is not None:
-            self._use_task = asyncio.create_task(self._await_use(result))
+            self._use_task = start_task(self.registry.task_group, self._await_use(result))
 
     async def _await_use(self, result: Awaitable[None]) -> None:
         try:
             await result
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             return
         except Exception:  # noqa: BLE001 - keep host modal alive
             if self._can_update_ui:

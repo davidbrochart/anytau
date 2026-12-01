@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 
-import httpx
+import anyio
+import httpx2
 import pytest
 
+from conftest import collect_results, wait_for
 from tau_agent.harness import SimpleCancellationToken
+from tau_coding._tasks import await_task, start_task, task_done
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.extensions import (
     DynamicProvider,
@@ -46,11 +48,6 @@ from tau_coding.paths import TauPaths
 pytestmark = pytest.mark.anyio
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 def _provider(provider_id: str = "second", *, refresh_models=None) -> DynamicProvider:
     return DynamicProvider(
         id=provider_id,
@@ -77,10 +74,10 @@ def _context(action: str, backend_id: str = "second") -> LocalOperationContext:
     )
 
 
-async def test_refresh_stress_keeps_latest_snapshot_and_closes_generation() -> None:
+async def test_refresh_stress_keeps_latest_snapshot_and_closes_generation(task_group) -> None:
     calls = 0
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    entered = anyio.Event()
+    release = anyio.Event()
 
     async def refresh(context) -> ProviderModelSnapshot:
         nonlocal calls
@@ -90,13 +87,13 @@ async def test_refresh_stress_keeps_latest_snapshot_and_closes_generation() -> N
         model = f"model-{calls}"
         return ProviderModelSnapshot((ProviderModel(model),), model)
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     registry = runtime.provider_registry
     registry.register("test:second", _provider(refresh_models=refresh))
-    waiters = [asyncio.create_task(registry.refresh("second")) for _ in range(20)]
+    waiters = [start_task(task_group, registry.refresh("second")) for _ in range(20)]
     await entered.wait()
     release.set()
-    results = await asyncio.gather(*waiters)
+    results = await collect_results(*waiters)
 
     assert calls == 1
     assert {result.status for result in results} == {"published"}
@@ -105,16 +102,16 @@ async def test_refresh_stress_keeps_latest_snapshot_and_closes_generation() -> N
     assert registry.effective("second") is None
 
 
-async def test_refresh_from_retired_generation_cannot_publish() -> None:
-    entered = asyncio.Event()
-    release = asyncio.Event()
+async def test_refresh_from_retired_generation_cannot_publish(task_group) -> None:
+    entered = anyio.Event()
+    release = anyio.Event()
 
     async def refresh(context) -> ProviderModelSnapshot:
         entered.set()
         await release.wait()
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     registry = runtime.provider_registry
     registry.register("test:second", _provider())
     # Replace the callback while keeping the test provider's public shape.
@@ -130,33 +127,32 @@ async def test_refresh_from_retired_generation_cannot_publish() -> None:
             refresh_models=refresh,
         ),
     )
-    pending = asyncio.create_task(registry.refresh("second"))
+    pending = start_task(task_group, registry.refresh("second"))
     await entered.wait()
     runtime.reset_for_reload()
     release.set()
-    result = await pending
+    result = await await_task(pending)
 
     assert result.status == "cancelled"
     assert registry.effective("second") is None
     await runtime.aclose()
 
 
-async def test_local_retire_bounds_cancellation_resistant_backend() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_local_retire_bounds_cancellation_resistant_backend(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     providers.register("test:second", _provider())
     registry = LocalBackendRegistry(providers, generation_id="generation")
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    entered = anyio.Event()
+    release = anyio.Event()
 
     async def operation(context: LocalOperationContext) -> LocalOperationResult:
         entered.set()
-        while not release.is_set():
-            try:
+        try:
+            await release.wait()
+        except anyio.get_cancelled_exc_class():
+            # Simulate a backend that needs to finish network cleanup.
+            with anyio.fail_after(5, shield=True):
                 await release.wait()
-            except asyncio.CancelledError:
-                # Simulate a backend finishing network cleanup later. The
-                # registry must not inject another cancellation into this path.
-                continue
         return LocalOperationResult(backend_status=LocalBackendStatus(state="ready"))
 
     backend = LocalBackend(
@@ -169,30 +165,30 @@ async def test_local_retire_bounds_cancellation_resistant_backend() -> None:
         refresh=operation,
     )
     registry.register("test:second", backend)
-    pending = asyncio.create_task(registry.refresh("second"))
+    pending = start_task(task_group, registry.refresh("second"))
     await entered.wait()
 
-    started = asyncio.get_running_loop().time()
-    close_task = asyncio.create_task(registry.aclose())
-    await asyncio.sleep(LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS / 2)
-    assert not close_task.done()
-    await close_task
-    elapsed = asyncio.get_running_loop().time() - started
+    started = anyio.current_time()
+    close_task = start_task(task_group, registry.aclose())
+    await anyio.sleep(LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS / 2)
+    assert not task_done(close_task)
+    await await_task(close_task)
+    elapsed = anyio.current_time() - started
     assert elapsed < 1.0
-    assert pending.done() is False
+    assert task_done(pending) is False
 
     release.set()
-    result = await asyncio.wait_for(pending, timeout=0.5)
+    result = await wait_for(pending, timeout=0.5)
     assert result.stale is True
     await providers.aclose()
 
 
-async def test_local_replacement_discards_late_result_and_new_operation_wins() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_local_replacement_discards_late_result_and_new_operation_wins(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     providers.register("test:second", _provider())
     registry = LocalBackendRegistry(providers, generation_id="generation")
-    old_started = asyncio.Event()
-    old_release = asyncio.Event()
+    old_started = anyio.Event()
+    old_release = anyio.Event()
 
     async def old_refresh(context: LocalOperationContext) -> LocalBackendStatus:
         old_started.set()
@@ -214,11 +210,11 @@ async def test_local_replacement_discards_late_result_and_new_operation_wins() -
         )
 
     registry.register("test:second", backend(old_refresh))
-    old_task = asyncio.create_task(registry.refresh("second"))
+    old_task = start_task(task_group, registry.refresh("second"))
     await old_started.wait()
     registry.register("test:second", backend(new_refresh))
     old_release.set()
-    assert (await old_task).stale is True
+    assert (await await_task(old_task)).stale is True
     fresh = await registry.refresh("second")
     assert fresh.backend_status is not None
     assert fresh.backend_status.models[0].id == "new"
@@ -238,9 +234,9 @@ async def test_missing_model_reference_survives_refresh_and_restart(tmp_path: Pa
         )
     )
     credentials = FileCredentialStore(paths.home / "credentials.json")
-    client = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda request: httpx2.Response(
                 200,
                 json={"status": "ok"}
                 if request.url.path == "/health"
@@ -285,10 +281,10 @@ async def test_secret_state_and_diagnostics_never_contain_key(tmp_path: Path) ->
     state_store = LlamaCppStateStore(paths=paths)
     credentials = FileCredentialStore(paths.home / "credentials.json")
 
-    async def dispatch(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("offline", request=request)
+    async def dispatch(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("offline", request=request)
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(dispatch))
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(dispatch))
     service = LlamaCppService(
         state_store=state_store,
         credential_store=credentials,

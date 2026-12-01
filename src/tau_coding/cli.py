@@ -8,11 +8,11 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from os import environ
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal, get_args, get_type_hints
 
 import anyio
-import typer
-from typer.core import TyperGroup
+from anyio.abc import TaskGroup
+from cyclopts import App, CycloptsError, Parameter
 
 from tau_agent.provider import ModelProvider
 from tau_agent.session import JsonlSessionStorage, SessionEntry, SessionStorage
@@ -22,6 +22,7 @@ from tau_ai.env import (
     DEFAULT_OPENAI_COMPATIBLE_MAX_RETRY_DELAY_SECONDS,
     DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS,
 )
+from tau_coding._tasks import with_task_group
 from tau_coding.catalog_loader import user_catalog_path
 from tau_coding.commands import format_reload_summary
 from tau_coding.credentials import FileCredentialStore
@@ -104,27 +105,20 @@ def _force_utf8_streams() -> None:
 _force_utf8_streams()
 
 
-class _TauGroup(TyperGroup):
-    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
-        # Commands share the positional-prompt argument. Recognize the narrow
-        # command-discovery form before Click stops parsing at the first word.
-        # Do not extract help tokens from literal prompts or after an explicit --.
-        if (
-            len(args) == 2
-            and args[0]
-            and not args[0].startswith("-")
-            and not any(char.isspace() for char in args[0])
-            and args[1] == "--help"
-        ):
-            args = ["--help"]
-        return super().parse_args(ctx, args)
+class UsageError(ValueError):
+    """Invalid CLI arguments or configuration."""
+
+    def __init__(self, message: str, *, param_hint: str | None = None) -> None:
+        super().__init__(f"Invalid value for {param_hint}: {message}" if param_hint else message)
 
 
-app = typer.Typer(
+_cli = App(
     name="tau",
-    cls=_TauGroup,
     help="Tau coding-agent harness.",
-    epilog="""Commands:
+    version_flags=(),
+    default_parameter=Parameter(negative=False, allow_leading_hyphen=True),
+    help_flags=("--help",),
+    help_epilogue="""Commands:
 
   tau install SOURCE [--force] - Install a trusted local or Git extension.
 
@@ -138,8 +132,6 @@ app = typer.Typer(
 
   tau setup - Configure an OpenAI-compatible provider.
 """,
-    add_completion=False,
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
 )
 
 
@@ -156,25 +148,25 @@ def install_command(args: list[str]) -> None:
         if arg == "--force":
             force = True
         elif arg.startswith("-"):
-            raise typer.BadParameter(f"Unknown option for `tau install`: {arg}")
+            raise UsageError(f"Unknown option for `tau install`: {arg}")
         elif source is None:
             source = arg
         else:
-            raise typer.BadParameter("Usage: tau install <source> [--force]")
+            raise UsageError("Usage: tau install <source> [--force]")
     if source is None:
-        raise typer.BadParameter("Usage: tau install <source> [--force]")
+        raise UsageError("Usage: tau install <source> [--force]")
 
-    typer.echo(
+    print(
         "Warning: extensions execute arbitrary Python with your user permissions. "
         "Only install sources you trust.",
-        err=True,
+        file=sys.stderr,
     )
     try:
         destination = install_extension(source, force=force)
     except ExtensionInstallError as exc:
-        typer.echo(f"Could not install extension: {exc}", err=True)
-        raise typer.Exit(1) from exc
-    typer.echo(f"Installed {source} to {destination}")
+        print(f"Could not install extension: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    print(f"Installed {source} to {destination}")
 
 
 def setup_command(
@@ -202,49 +194,46 @@ def setup_command(
     )
     updated = upsert_openai_compatible_provider(settings, provider, set_default=set_default)
     path = save_provider_settings(updated)
-    typer.echo(
-        f"Saved provider '{provider.name}' to {user_catalog_path()} and preferences to {path}"
-    )
+    print(f"Saved provider '{provider.name}' to {user_catalog_path()} and preferences to {path}")
     if provider.api_key_env not in environ:
-        typer.echo(f"Set {provider.api_key_env} before running Tau with this provider.", err=True)
+        print(f"Set {provider.api_key_env} before running Tau with this provider.", file=sys.stderr)
 
 
-@app.callback(invoke_without_command=True)
+@_cli.default
 def main(
-    ctx: typer.Context,
     prompt_args: Annotated[
         list[str] | None,
-        typer.Argument(help="Initial prompt to run in interactive TUI mode."),
+        Parameter(help="Initial prompt to run in interactive TUI mode."),
     ] = None,
+    /,
+    *,
     print_mode: Annotated[
         bool,
-        typer.Option(
-            "--print",
-            "-p",
+        Parameter(
+            ("--print", "-p"),
             help="Run the positional prompt in non-interactive print mode.",
         ),
     ] = False,
     prompt_option: Annotated[
         str | None,
-        typer.Option(
+        Parameter(
             "--prompt",
             help="Removed; pass the prompt positionally and use --print instead.",
-            hidden=True,
+            show=False,
         ),
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="Configured provider name to use."),
+        Parameter("--provider", help="Configured provider name to use."),
     ] = None,
     model: Annotated[
         str | None,
-        typer.Option("--model", "-m", help="Model name to request from the provider."),
+        Parameter(("--model", "-m"), help="Model name to request from the provider."),
     ] = None,
     thinking: Annotated[
         str | None,
-        typer.Option(
-            "--thinking",
-            "-t",
+        Parameter(
+            ("--thinking", "-t"),
             help=(
                 "Initial thinking level for this run "
                 f"({', '.join(THINKING_LEVELS)}). "
@@ -254,80 +243,81 @@ def main(
     ] = None,
     setup_base_url: Annotated[
         str,
-        typer.Option("--base-url", help="OpenAI-compatible base URL for `tau setup`."),
+        Parameter("--base-url", help="OpenAI-compatible base URL for `tau setup`."),
     ] = DEFAULT_OPENAI_COMPATIBLE_BASE_URL,
     setup_api_key_env: Annotated[
         str,
-        typer.Option("--api-key-env", help="API key environment variable for `tau setup`."),
+        Parameter("--api-key-env", help="API key environment variable for `tau setup`."),
     ] = "OPENAI_API_KEY",
     setup_timeout_seconds: Annotated[
         float,
-        typer.Option(
+        Parameter(
             "--timeout-seconds",
             help="HTTP timeout in seconds for `tau setup` provider requests.",
         ),
     ] = DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS,
     setup_max_retries: Annotated[
         int,
-        typer.Option("--max-retries", help="Provider retry count for `tau setup`."),
+        Parameter("--max-retries", help="Provider retry count for `tau setup`."),
     ] = DEFAULT_OPENAI_COMPATIBLE_MAX_RETRIES,
     setup_max_retry_delay_seconds: Annotated[
         float,
-        typer.Option(
+        Parameter(
             "--max-retry-delay-seconds",
             help="Provider retry delay in seconds for `tau setup`.",
         ),
     ] = DEFAULT_OPENAI_COMPATIBLE_MAX_RETRY_DELAY_SECONDS,
     setup_default: Annotated[
         bool,
-        typer.Option("--set-default/--no-set-default", help="Make setup provider the default."),
+        Parameter(
+            "--set-default", negative="--no-set-default", help="Make setup provider the default."
+        ),
     ] = True,
     cwd: Annotated[
         Path | None,
-        typer.Option("--cwd", help="Working directory for built-in coding tools."),
+        Parameter("--cwd", help="Working directory for built-in coding tools."),
     ] = None,
     mode: Annotated[
         PrintOutputMode | None,
-        typer.Option(
+        Parameter(
             "--mode",
             help="Run headlessly with this output format (text, json, transcript, or rpc).",
         ),
     ] = None,
     output: Annotated[
         PrintOutputMode | None,
-        typer.Option(
-            "--output",
-            "-o",
+        Parameter(
+            ("--output", "-o"),
             help="Removed; use --mode instead.",
-            hidden=True,
+            show=False,
         ),
     ] = None,
     session: Annotated[
         str | None,
-        typer.Option("--session", help="Resume a session id in TUI or print mode."),
+        Parameter("--session", help="Resume a session id in TUI or print mode."),
     ] = None,
     resume: Annotated[
         str | None,
-        typer.Option(
+        Parameter(
             "--resume",
             help="Removed; use --session <session-id> instead.",
-            hidden=True,
+            show=False,
         ),
     ] = None,
     new_session: Annotated[
         bool,
-        typer.Option("--new-session", help="Create a new session in TUI mode (default)."),
+        Parameter("--new-session", help="Create a new session in TUI mode (default)."),
     ] = False,
     session_id: Annotated[
         str | None,
-        typer.Option(
+        Parameter(
             "--session-id",
             help="Set the exact id for the newly created print-mode session.",
         ),
     ] = None,
     system_prompt: Annotated[
         str | None,
-        typer.Option(
+        Parameter(
             "--system-prompt",
             metavar="TEXT_OR_PATH",
             help="Replace the default system-prompt base with literal text or a UTF-8 file.",
@@ -335,7 +325,7 @@ def main(
     ] = None,
     append_system_prompt: Annotated[
         list[str] | None,
-        typer.Option(
+        Parameter(
             "--append-system-prompt",
             metavar="TEXT_OR_PATH",
             help="Append literal text or a UTF-8 file to the system prompt (repeatable).",
@@ -343,115 +333,111 @@ def main(
     ] = None,
     auto_compact_threshold: Annotated[
         int | None,
-        typer.Option(
+        Parameter(
             "--auto-compact-threshold",
             help="Automatically compact TUI context above this rough token estimate.",
         ),
     ] = None,
     extension: Annotated[
         list[Path] | None,
-        typer.Option(
-            "--extension",
-            "-e",
+        Parameter(
+            ("--extension", "-e"),
             help="Load an extension file or directory (repeatable).",
         ),
     ] = None,
     extension_legacy: Annotated[
         list[Path] | None,
-        typer.Option(
+        Parameter(
             "-x",
             help="Removed; use -e/--extension instead.",
-            hidden=True,
+            show=False,
         ),
     ] = None,
     export: Annotated[
         bool,
-        typer.Option(
+        Parameter(
             "--export",
             help="Export the given session id or JSONL path (mirrors `tau export`).",
         ),
     ] = False,
     no_extensions: Annotated[
         bool,
-        typer.Option(
+        Parameter(
             "--no-extensions",
             help="Disable extension directory discovery (explicit -e paths still load).",
         ),
     ] = False,
     project_extensions: Annotated[
         bool,
-        typer.Option(
+        Parameter(
             "--project-extensions",
             help="Also load trusted project .tau/extensions (additional code opt-in).",
         ),
     ] = False,
     approve: Annotated[
         bool,
-        typer.Option("--approve", "-a", help="Trust protected project inputs for this run."),
+        Parameter(("--approve", "-a"), help="Trust protected project inputs for this run."),
     ] = False,
     no_approve: Annotated[
         bool,
-        typer.Option("--no-approve", "-na", help="Decline protected project inputs for this run."),
+        Parameter(("--no-approve", "-na"), help="Decline protected project inputs for this run."),
     ] = False,
     version: Annotated[
         bool,
-        typer.Option("--version", "-v", help="Show Tau's version and exit."),
+        Parameter(("--version", "-v"), help="Show Tau's version and exit."),
     ] = False,
     models: Annotated[
         bool,
-        typer.Option("--models", help="With `tau update`, refresh model catalogs only."),
+        Parameter("--models", help="With `tau update`, refresh model catalogs only."),
     ] = False,
 ) -> None:
     """Run the Tau CLI."""
     current_version = _current_version()
     if version:
-        typer.echo(f"tau {current_version}")
-        raise typer.Exit()
+        print(f"tau {current_version}")
+        raise SystemExit()
 
     try:
         TauPaths()
     except ValueError as exc:
-        raise typer.BadParameter(str(exc), param_hint="TAU_HOME") from exc
-
-    if ctx.invoked_subcommand is not None:
-        return
+        raise UsageError(str(exc), param_hint="TAU_HOME") from exc
 
     if approve and no_approve:
-        raise typer.BadParameter("--approve and --no-approve cannot be used together")
+        raise UsageError("--approve and --no-approve cannot be used together")
     trust_override: TrustOverride | None = (
         "approve" if approve else "decline" if no_approve else None
     )
 
     if resume is not None:
-        raise typer.BadParameter(
+        raise UsageError(
             f"--resume was renamed to --session. Use `tau --session {resume}` instead."
         )
 
     if session is not None and new_session:
-        raise typer.BadParameter("--session and --new-session cannot be used together")
+        raise UsageError("--session and --new-session cannot be used together")
     if session is not None and session_id is not None:
-        raise typer.BadParameter("--session and --session-id cannot be used together")
+        raise UsageError("--session and --session-id cannot be used together")
 
     if prompt_option is not None:
-        raise typer.BadParameter(
+        raise UsageError(
             "--prompt was removed. Pass the prompt positionally and use --print, e.g. "
             f'`tau --print "{prompt_option}"`.'
         )
 
     if output is not None:
-        raise typer.BadParameter(
+        raise UsageError(
             f"--output was renamed to --mode. Use `tau --mode {output.value}` instead."
         )
 
     if extension_legacy is not None:
-        raise typer.BadParameter("-x was renamed to -e/--extension.")
+        raise UsageError("-x was renamed to -e/--extension.")
 
     thinking_level_override: ThinkingLevel | None = None
     if thinking is not None:
         try:
             thinking_level_override = normalize_thinking_level(thinking)
         except ValueError as exc:
-            raise typer.BadParameter(str(exc)) from exc
+            raise UsageError(str(exc)) from exc
 
     rpc_requested = mode is PrintOutputMode.rpc
     print_requested = print_mode or (mode is not None and not rpc_requested)
@@ -459,35 +445,35 @@ def main(
 
     if session_id is not None:
         if not print_requested:
-            raise typer.BadParameter("--session-id is only supported in print mode")
+            raise UsageError("--session-id is only supported in print mode")
         try:
             validate_session_id(session_id)
         except ValueError as exc:
-            raise typer.BadParameter(str(exc)) from exc
+            raise UsageError(str(exc)) from exc
 
     positional_args = prompt_args or []
     command = positional_args[0] if positional_args else None
     initial_prompt = " ".join(positional_args) if positional_args else None
 
     if rpc_requested and export:
-        raise typer.BadParameter("--export cannot be combined with --mode rpc")
+        raise UsageError("--export cannot be combined with --mode rpc")
 
     if not rpc_requested and not print_requested and not export and command == "update":
         positional_models = positional_args[1:] == ["--models"]
         if len(positional_args) != 1 and not positional_models:
-            raise typer.BadParameter("Usage: tau update [--models]")
+            raise UsageError("Usage: tau update [--models]")
         if models or positional_models:
             update_models_command()
         else:
             update_command()
-        raise typer.Exit()
+        raise SystemExit()
 
     if models:
-        raise typer.BadParameter("--models is only supported with `tau update`")
+        raise UsageError("--models is only supported with `tau update`")
 
     if not rpc_requested and not print_requested and not export and command == "install":
         install_command(positional_args[1:])
-        raise typer.Exit()
+        raise SystemExit()
 
     if (
         not rpc_requested
@@ -497,14 +483,14 @@ def main(
         and len(positional_args) == 1
     ):
         render_session_list(SessionManager().list_sessions())
-        raise typer.Exit()
+        raise SystemExit()
 
     if not rpc_requested and not print_requested and not export and command == "export":
         _run_export_cli(positional_args[1:])
 
     if export and not rpc_requested:
         if print_requested:
-            raise typer.BadParameter("--export cannot be combined with --print/--mode.")
+            raise UsageError("--export cannot be combined with --print/--mode.")
         _run_export_cli(positional_args)
 
     if (
@@ -514,7 +500,7 @@ def main(
         and len(positional_args) == 1
     ):
         providers_command()
-        raise typer.Exit()
+        raise SystemExit()
 
     if (
         not rpc_requested
@@ -532,7 +518,7 @@ def main(
             max_retry_delay_seconds=setup_max_retry_delay_seconds,
             set_default=setup_default,
         )
-        raise typer.Exit()
+        raise SystemExit()
 
     extension_paths = tuple(extension or ())
     custom_system_prompt = (
@@ -544,9 +530,7 @@ def main(
 
     if rpc_requested:
         if initial_prompt is not None:
-            raise typer.BadParameter(
-                "RPC mode reads commands from stdin and does not accept a prompt"
-            )
+            raise UsageError("RPC mode reads commands from stdin and does not accept a prompt")
         try:
             anyio.run(
                 partial(
@@ -567,8 +551,8 @@ def main(
                 trust_override,
             )
         except (RuntimeError, ValueError) as exc:
-            raise typer.BadParameter(str(exc)) from exc
-        raise typer.Exit()
+            raise UsageError(str(exc)) from exc
+        raise SystemExit()
 
     if not print_requested:
         # A due PyPI check runs in the background once the TUI is up.
@@ -600,21 +584,21 @@ def main(
                 else anyio.run(tui_runner, *tui_args, trust_override)
             )
         except (RuntimeError, ValueError) as exc:
-            raise typer.BadParameter(str(exc)) from exc
+            raise UsageError(str(exc)) from exc
         if resumable_session_id is not None:
-            typer.echo(f"To resume this session: tau --session {resumable_session_id}")
-        raise typer.Exit()
+            print(f"To resume this session: tau --session {resumable_session_id}")
+        raise SystemExit()
 
     prompt = _merge_stdin_prompt(initial_prompt or "")
     if not prompt:
-        raise typer.BadParameter(
+        raise UsageError(
             'Usage: tau --print "<prompt>" (or --mode text|json|transcript "<prompt>"); '
             "a prompt can also be piped in via stdin"
         )
 
     notice = _startup_update_notice()
     if notice is not None and effective_output is PrintOutputMode.text:
-        typer.echo(notice.message, err=True)
+        print(notice.message, file=sys.stderr)
 
     try:
         print_args = (
@@ -645,9 +629,9 @@ def main(
                 else anyio.run(print_runner, *print_args, trust_override)
             )
     except (RuntimeError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
+        raise UsageError(str(exc)) from exc
     if not ok:
-        raise typer.Exit(1)
+        raise SystemExit(1)
 
 
 def _require_interactive_terminal() -> None:
@@ -664,6 +648,56 @@ def _require_interactive_terminal() -> None:
             "Use --print or --mode text|json|transcript for headless execution, "
             "or --mode rpc for JSONL RPC."
         )
+
+
+def _argument_options() -> dict[str, bool]:
+    """Map each option name to whether it consumes the next token."""
+    options = {"--help": False, "--no-set-default": False}
+    for hint in get_type_hints(main, include_extras=True).values():
+        if not (arguments := get_args(hint)) or len(arguments) != 2:
+            continue
+        value_type, parameter = arguments
+        if isinstance(parameter, Parameter) and parameter.name:
+            for name in parameter.name:
+                options[name] = value_type is not bool
+    return options
+
+
+_OPTIONS = _argument_options()
+
+
+def _cli_tokens(args: list[str]) -> list[str]:
+    """Separate CLI options from the literal prompt or utility arguments."""
+    if (
+        len(args) == 2
+        and args[0]
+        and not args[0].startswith("-")
+        and not any(char.isspace() for char in args[0])
+        and args[1] == "--help"
+    ):
+        return ["--help"]
+
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            return args
+        option, equals, _ = token.partition("=")
+        if option not in _OPTIONS:
+            return [*args[:index], "--", *args[index:]]
+        index += 2 if _OPTIONS[option] and not equals else 1
+    return args
+
+
+def app(args: Sequence[str] | None = None) -> None:
+    """Parse and run AnyTau's command line."""
+    try:
+        _cli(_cli_tokens(list(sys.argv[1:] if args is None else args)), exit_on_error=False)
+    except UsageError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(2) from None
+    except CycloptsError:
+        raise SystemExit(2) from None
 
 
 async def run_openai_tui(
@@ -742,41 +776,39 @@ def update_models_command() -> None:
     try:
         result = anyio.run(refresh)
     except ModelsDevRefreshError as error:
-        typer.echo(str(error), err=True)
-        raise typer.Exit(1) from error
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1) from error
     status = "refreshed" if result.refreshed else "unchanged"
-    typer.echo(
-        f"Model catalogs {status}: {result.model_count} models cached at {result.cache_path}"
-    )
+    print(f"Model catalogs {status}: {result.model_count} models cached at {result.cache_path}")
 
 
 def update_command() -> None:
     """Upgrade Tau using the installer that manages the current environment."""
     result = update_tau()
     if not result.succeeded:
-        typer.echo("Could not safely update Tau:", err=True)
+        print("Could not safely update Tau:", file=sys.stderr)
         for failure in result.failures:
-            typer.echo(f"- {failure}", err=True)
-        raise typer.Exit(1)
+            print(f"- {failure}", file=sys.stderr)
+        raise SystemExit(1)
     if result.stdout:
-        typer.echo(result.stdout)
+        print(result.stdout)
     if result.stderr:
-        typer.echo(result.stderr, err=True)
+        print(result.stderr, file=sys.stderr)
     if result.deferred:
-        typer.echo(f"Tau update handed off with: {' '.join(result.command or ())}")
+        print(f"Tau update handed off with: {' '.join(result.command or ())}")
     else:
-        typer.echo(f"Tau update completed with: {' '.join(result.command or ())}")
+        print(f"Tau update completed with: {' '.join(result.command or ())}")
 
 
 def render_session_list(records: list[CodingSessionRecord]) -> None:
     """Render indexed sessions for the CLI."""
     if not records:
-        typer.echo("No sessions found.")
+        print("No sessions found.")
         return
 
     for record in records:
         title = record.title or "Untitled"
-        typer.echo(f"{record.id}\t{title}\t{record.model}\t{record.cwd}")
+        print(f"{record.id}\t{title}\t{record.model}\t{record.cwd}")
 
 
 async def export_session_command(
@@ -810,7 +842,7 @@ def _run_export_cli(args: list[str]) -> None:
     try:
         session_ref, output_path, export_format = _parse_export_cli_args(args)
     except RuntimeError as exc:
-        raise typer.BadParameter(str(exc)) from exc
+        raise UsageError(str(exc)) from exc
     try:
         exported_path = anyio.run(
             export_session_command,
@@ -819,9 +851,9 @@ def _run_export_cli(args: list[str]) -> None:
             export_format,
         )
     except (RuntimeError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(f"Exported session to {exported_path}")
-    raise typer.Exit()
+        raise UsageError(str(exc)) from exc
+    print(f"Exported session to {exported_path}")
+    raise SystemExit()
 
 
 def _resolve_prompt_input(value: str, *, option: str) -> str:
@@ -833,7 +865,7 @@ def _resolve_prompt_input(value: str, *, option: str) -> str:
     try:
         exists = path.exists()
     except OSError as exc:
-        raise typer.BadParameter(
+        raise UsageError(
             f"Could not inspect {option} path {path}: {exc}",
             param_hint=option,
         ) from exc
@@ -842,7 +874,7 @@ def _resolve_prompt_input(value: str, *, option: str) -> str:
     try:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
-        raise typer.BadParameter(
+        raise UsageError(
             f"Could not read {option} file {path}: {exc}",
             param_hint=option,
         ) from exc
@@ -961,7 +993,7 @@ def render_provider_settings(
     for provider in settings.providers:
         marker = "*" if provider.name == settings.default_provider else " "
         models = ",".join(provider.models)
-        typer.echo(
+        print(
             f"{marker}\t{provider.name}\t{provider_kind(provider)}\t"
             f"{provider.default_model}\t{models}\t{provider.api_key_env}\t"
             f"{_provider_credential_status(provider, credential_reader=credential_reader)}\t"
@@ -988,7 +1020,9 @@ def _provider_credential_status(
     return "missing"
 
 
+@with_task_group
 async def run_openai_rpc_mode(
+    task_group: TaskGroup,
     model: str | None,
     cwd: Path,
     provider_name: str | None = None,
@@ -1066,6 +1100,7 @@ async def run_openai_rpc_mode(
     )
     session = await CodingSession.load(
         CodingSessionConfig(
+            task_group=task_group,
             provider=provider,
             model=selected_model or selection.model,
             requested_provider=selected_provider if explicit_selection else None,
@@ -1319,7 +1354,9 @@ def _create_print_session(
     )
 
 
+@with_task_group
 async def run_print_mode(
+    task_group: TaskGroup,
     *,
     prompt: str,
     model: str,
@@ -1356,6 +1393,7 @@ async def run_print_mode(
     """
     prepared = await prepare_coding_session(
         CodingSessionConfig(
+            task_group=task_group,
             provider=provider,
             model=model,
             thinking_level_override=thinking_level_override,
@@ -1389,7 +1427,7 @@ async def run_print_mode(
         command = prepared.session.handle_command(prompt)
         await prepared.abort()
         if command.message:
-            typer.echo(command.message)
+            print(command.message)
         return True
     session = await prepared.adopt()
     if startup_model_override:
@@ -1397,7 +1435,7 @@ async def run_print_mode(
     session.extension_runtime.set_ui_bridge(StderrUiBridge())
     for diagnostic in session.resource_diagnostics:
         if diagnostic.kind == "project-trust":
-            typer.echo(diagnostic.format(), err=True)
+            print(diagnostic.format(), file=sys.stderr)
     await session.emit_pending_session_start()
     renderer = create_event_renderer(
         output,
@@ -1411,7 +1449,7 @@ async def run_print_mode(
                 terminal_command.command,
                 add_to_context=terminal_command.add_to_context,
             )
-            typer.echo(_format_terminal_command_result(result))
+            print(_format_terminal_command_result(result))
             return result.ok
         command = session.handle_command(prompt)
         if command.handled:
@@ -1438,7 +1476,7 @@ async def run_print_mode(
                 else:
                     message = f"Session renamed: {renamed}"
             if message:
-                typer.echo(message)
+                print(message)
             return True
         async for event in session.prompt(prompt):
             renderer.render(event)

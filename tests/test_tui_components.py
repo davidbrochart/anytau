@@ -472,9 +472,9 @@ class _SidebarRenderCrash(Static):
 
 
 @pytest.mark.anyio
-async def test_sidebar_render_failure_is_quarantined_and_diagnosed() -> None:
+async def test_sidebar_render_failure_is_quarantined_and_diagnosed(task_group) -> None:
     session = FakeSession()
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     session.extension_runtime = runtime
     app = TauTuiApp(session)
 

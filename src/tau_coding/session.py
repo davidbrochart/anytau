@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import string
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -10,6 +9,9 @@ from dataclasses import dataclass, field, replace
 from os import environ
 from pathlib import Path
 from typing import Literal
+
+import anyio
+from anyio.abc import TaskGroup
 
 from tau_agent.events import AgentEndEvent, AgentEvent, MessageEndEvent, ToolExecutionEndEvent
 from tau_agent.harness import AgentHarness, AgentHarnessConfig, QueuedMessages
@@ -46,6 +48,15 @@ from tau_agent.tools import AgentTool
 from tau_agent.types import JSONValue
 from tau_ai.model_catalog import ModelCatalogProvider, RuntimeModel, RuntimeModelCatalog
 from tau_ai.model_limits import ModelLimitsProvider, RuntimeModelLimits
+from tau_coding._tasks import (
+    BackgroundTask,
+    await_task,
+    cancellation_error,
+    shield,
+    start_task,
+    task_done,
+    task_result,
+)
 from tau_coding.branch_summary import summarize_branch_messages_with_model
 from tau_coding.codex_model_store import (
     cached_codex_model_catalog,
@@ -183,7 +194,7 @@ TREE_RUNNING_MESSAGE = "Tau is still working. Press Escape to interrupt before u
 
 
 async def _await_cleanup_completion[CleanupResult](
-    task: asyncio.Task[CleanupResult],
+    task: BackgroundTask[CleanupResult],
 ) -> bool:
     """Wait through caller cancellation without forwarding it into cleanup.
 
@@ -191,22 +202,18 @@ async def _await_cleanup_completion[CleanupResult](
     contained until the independently owned cleanup task reaches a terminal
     state.
     """
-    cancelled = False
-    while True:
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-            if not task.done():
-                continue
-        except BaseException:  # cleanup outcome is inspected by its owner
-            pass
-        return cancelled
+    try:
+        await task.wait()
+    except anyio.get_cancelled_exc_class():
+        await shield(task.wait())
+        return True
+    return False
 
 
 async def _finish_adopted_runtime_close(runtime: ExtensionRuntime) -> None:
     """Finish outgoing cleanup after publication without failing adoption."""
-    task = asyncio.create_task(
+    task = start_task(
+        runtime.task_group,
         runtime.aclose(),
         name="tau-adopted-extension-runtime-close",
     )
@@ -214,12 +221,13 @@ async def _finish_adopted_runtime_close(runtime: ExtensionRuntime) -> None:
     # Publication is already committed. Cleanup cancellation/failure must not
     # masquerade as rollback while the task's outcome still gets retrieved.
     with suppress(BaseException):
-        task.result()
+        task_result(task)
 
 
 async def _finish_aborted_session_close(session: CodingSession) -> None:
     """Discharge an unpublished session's resources without masking its abort."""
-    task = asyncio.create_task(
+    task = start_task(
+        session.extension_runtime.task_group,
         session.aclose(),
         name="tau-aborted-coding-session-close",
     )
@@ -227,7 +235,7 @@ async def _finish_aborted_session_close(session: CodingSession) -> None:
     # The pre-publication failure remains primary, but every owned provider was
     # attempted by CodingSession's durable, idempotent close task.
     with suppress(BaseException):
-        task.result()
+        task_result(task)
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,6 +355,7 @@ class CodingSessionConfig:
     model: str
     storage: SessionStorage
     cwd: Path
+    task_group: TaskGroup | None = field(default=None, kw_only=True)
     system: str | None = None
     custom_system_prompt: str | None = None
     append_system_prompt: str | None = None
@@ -455,7 +464,9 @@ class CodingSession:
         self._config = config
         self._state = state
         self._harness = harness
-        self._extension_runtime = extension_runtime or ExtensionRuntime()
+        self._extension_runtime = extension_runtime or ExtensionRuntime(
+            task_group=config.task_group
+        )
         self._provider_registry = self._extension_runtime.provider_registry
         self._image_support = image_support or ImageSupportState()
         self._session_start_pending = False
@@ -496,7 +507,7 @@ class CodingSession:
             None
         )
         self._owned_providers: list[ClosableModelProvider] = []
-        self._close_task: asyncio.Task[None] | None = None
+        self._close_task: BackgroundTask[None] | None = None
         self._diagnostic_logger = AgentCallDiagnosticLogger.from_paths(self._resource_paths.paths)
         self._credential_store = FileCredentialStore(
             credentials_path(self._resource_paths.paths) if self._resource_paths.paths else None
@@ -514,8 +525,12 @@ class CodingSession:
         self._attach_persistence_listener()
 
     @classmethod
-    async def load(cls, config: CodingSessionConfig) -> CodingSession:
+    async def load(
+        cls, config: CodingSessionConfig, *, task_group: TaskGroup | None = None
+    ) -> CodingSession:
         """Load a coding session from append-only storage."""
+        if task_group is not None:
+            config = replace(config, task_group=task_group)
         entries = await config.storage.read_all()
         pending_initial_entries: tuple[SessionEntry, ...] = ()
         if not entries:
@@ -551,6 +566,8 @@ class CodingSession:
             previous_runtime.provider_credentials if previous_runtime is not None else None
         )
         extension_runtime = ExtensionRuntime(
+            task_group=config.task_group
+            or (previous_runtime.task_group if previous_runtime is not None else None),
             paths=runtime_paths,
             credentials=injected_credentials or credential_store,
             environment=(
@@ -2453,6 +2470,7 @@ class CodingSession:
         unfiltered_paths = resource_paths_with_cwd(self._config.resource_paths, self.cwd)
         previous_ui = self._extension_runtime.ui
         staged_runtime = ExtensionRuntime(
+            task_group=self._extension_runtime.task_group,
             durable_providers=(
                 self._provider_settings.providers if self._provider_settings else ()
             ),
@@ -2840,6 +2858,7 @@ class CodingSession:
 
         replacement = await type(self).load(
             CodingSessionConfig(
+                task_group=self._extension_runtime.task_group,
                 provider=None if dynamic_resume else self._harness.config.provider,
                 model=model,
                 cwd=record.cwd,
@@ -3177,7 +3196,8 @@ class CodingSession:
         """
         close_task = self._close_task
         if close_task is None:
-            close_task = asyncio.create_task(
+            close_task = start_task(
+                self._extension_runtime.task_group,
                 self._close_owned_resources(),
                 name="tau-coding-session-close",
             )
@@ -3186,11 +3206,11 @@ class CodingSession:
         cancelled = await _await_cleanup_completion(close_task)
         error: BaseException | None = None
         try:
-            close_task.result()
+            task_result(close_task)
         except BaseException as exc:  # all resources were attempted before this outcome
             error = exc
         if cancelled:
-            raise asyncio.CancelledError
+            raise await cancellation_error()
         if error is not None:
             raise error
 
@@ -3379,7 +3399,7 @@ class CodingSession:
         events: AsyncIterator[AgentEvent] | None = None
         settled_event: AgentSettledEvent | None = None
         auto_name_attempted = False
-        auto_name_task: asyncio.Task[None] | None = None
+        auto_name_task: BackgroundTask[None] | None = None
         overflow_message: AssistantMessage | None = None
         route_failure_message: AssistantMessage | None = None
         try:
@@ -3433,13 +3453,17 @@ class CodingSession:
                 # the session alongside the agent's reply instead of delaying
                 # the reply's request behind the naming request.
                 if auto_name_message is not None:
-                    auto_name_task = asyncio.create_task(
-                        self._try_auto_name_session(auto_name_message, context=context),
+                    naming_started = anyio.Event()
+
+                    auto_name_task = start_task(
+                        self._extension_runtime.task_group,
+                        self._try_auto_name_session(
+                            auto_name_message, context=context, started=naming_started
+                        ),
                         name="tau-auto-name-session",
                     )
-                    # Let the naming request start first so provider calls keep
-                    # a deterministic order.
-                    await asyncio.sleep(0)
+                    # Give the naming task the first provider call on either backend.
+                    await naming_started.wait()
             if overflow_message is not None:
                 session_event_1 = CompactionStartEvent(reason="overflow")
                 await self._extension_runtime.emit_event(session_event_1)
@@ -3505,7 +3529,7 @@ class CodingSession:
             else:
                 await self._try_auto_compact(context=context, phase="auto_compact_after_prompt")
             if auto_name_task is not None:
-                await auto_name_task
+                await await_task(auto_name_task)
         except Exception as exc:
             self._last_diagnostic_log_path = self._diagnostic_logger.log_exception(
                 context=context,
@@ -3514,13 +3538,13 @@ class CodingSession:
             )
             raise
         finally:
-            if auto_name_task is not None and not auto_name_task.done():
+            if auto_name_task is not None and not task_done(auto_name_task):
                 auto_name_task.cancel()
             try:
-                await self._reconcile_run_persistence(events, context=context)
+                await shield(self._reconcile_run_persistence(events, context=context))
             finally:
                 if events is not None:
-                    settled_event = await self._dispatch_agent_settled()
+                    settled_event = await shield(self._dispatch_agent_settled())
         if settled_event is not None:
             yield settled_event
 
@@ -3573,10 +3597,10 @@ class CodingSession:
             raise
         finally:
             try:
-                await self._reconcile_run_persistence(events, context=context)
+                await shield(self._reconcile_run_persistence(events, context=context))
             finally:
                 if events is not None:
-                    settled_event = await self._dispatch_agent_settled()
+                    settled_event = await shield(self._dispatch_agent_settled())
         if settled_event is not None:
             yield settled_event
 
@@ -3944,7 +3968,9 @@ class CodingSession:
         first_message: str,
         *,
         context: AgentCallDiagnosticContext,
+        started: anyio.Event,
     ) -> None:
+        started.set()
         # Bind the naming result to the session that requested it: a concurrent
         # resume/new adopts a different config and harness on this object while
         # the naming request is in flight, and a late result must not rename the

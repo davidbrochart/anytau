@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 from collections.abc import Awaitable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import partial
 from itertools import count
 from os import environ
 from types import MappingProxyType
 from typing import Literal
 from uuid import uuid4
 
+import anyio
+from anyio.abc import TaskGroup
+
 from tau_agent.harness import SimpleCancellationToken
+from tau_coding._tasks import (
+    BackgroundTask,
+    await_task,
+    shield,
+    start_task,
+    task_done,
+)
 from tau_coding.extensions.providers import (
     CredentialReader,
     DynamicProvider,
@@ -28,10 +35,10 @@ DEFAULT_PROVIDER_REFRESH_TIMEOUT_SECONDS = 10.0
 PROVIDER_DISCOVERY_CANCELLATION_TIMEOUT_SECONDS = 0.25
 MAX_PROVIDER_REFRESH_DIAGNOSTICS = 100
 
-# asyncio keeps only weak task references. This process-owned supervisor keeps
+# The supervisor keeps
 # cancellation-requested discovery and its generation registry strongly
 # reachable through cooperative drain or bounded containment.
-_SUPERVISED_DISCOVERY_TASKS: set[asyncio.Task[ProviderModelSnapshot]] = set()
+_SUPERVISED_DISCOVERY_TASKS: set[BackgroundTask[ProviderModelSnapshot]] = set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +105,7 @@ class _RefreshOperation:
     """One owned refresh operation, independently of coalescing eligibility."""
 
     signal: SimpleCancellationToken
-    task: asyncio.Task[ProviderRefreshResult]
+    task: BackgroundTask[ProviderRefreshResult]
     waiters: int = 0
     cancellation_requested: bool = False
 
@@ -122,6 +129,7 @@ class DynamicProviderRegistry:
         durable_providers: Sequence[ProviderConfig] = (),
         *,
         generation_id: str | None = None,
+        task_group: TaskGroup | None = None,
         credentials: CredentialReader | None = None,
         environment: Mapping[str, str] | None = None,
     ) -> None:
@@ -130,6 +138,7 @@ class DynamicProviderRegistry:
             if provider.name in durable:
                 raise ValueError(f"Duplicate durable provider id: {provider.name}")
             durable[provider.name] = provider
+        self.task_group = task_group
         self._durable = MappingProxyType(durable)
         self._generation_id = generation_id or uuid4().hex
         self._credentials = credentials if credentials is not None else _NoCredentials()
@@ -140,9 +149,9 @@ class DynamicProviderRegistry:
         self._refresh_operations: dict[tuple[ProviderLayerToken, bool], _RefreshOperation] = {}
         self._owned_refresh_operations: set[_RefreshOperation] = set()
         self._refresh_revisions: dict[ProviderLayerToken, int] = {}
-        self._discovery_tasks: set[asyncio.Task[ProviderModelSnapshot]] = set()
+        self._discovery_tasks: set[BackgroundTask[ProviderModelSnapshot]] = set()
         self._discovery_cancellation_deadlines: dict[
-            asyncio.Task[ProviderModelSnapshot], float
+            BackgroundTask[ProviderModelSnapshot], float
         ] = {}
         self._diagnostics: dict[ProviderLayerToken, ProviderRefreshDiagnostic] = {}
         self._retired = False
@@ -326,14 +335,15 @@ class DynamicProviderRegistry:
         token = effective.layer_token
         key = (token, allow_network)
         operation = self._refresh_operations.get(key)
-        if operation is not None and (operation.task.done() or operation.task.cancelling()):
+        if operation is not None and (operation.task.status is not anyio.TaskHandle.Status.PENDING):
             self._detach_refresh_operation(key, operation)
             operation = None
         if operation is None:
             signal = SimpleCancellationToken()
             revision = self._refresh_revisions.get(token, 0) + 1
             self._refresh_revisions[token] = revision
-            task = asyncio.create_task(
+            task = start_task(
+                self.task_group,
                 self._run_refresh(
                     token,
                     effective.definition,
@@ -346,12 +356,12 @@ class DynamicProviderRegistry:
             operation = _RefreshOperation(signal=signal, task=task)
             self._refresh_operations[key] = operation
             self._owned_refresh_operations.add(operation)
-            task.add_done_callback(partial(self._finish_refresh, key, operation))
+            start_task(self.task_group, self._finish_refresh(key, operation))
         operation.waiters += 1
         timed_out = False
         try:
-            async with asyncio.timeout(timeout_seconds):
-                return await asyncio.shield(operation.task)
+            with anyio.fail_after(timeout_seconds):
+                return await await_task(operation.task)
         except TimeoutError:
             timed_out = True
             self._record_diagnostic(token, "timed_out", "provider model refresh timed out")
@@ -397,14 +407,17 @@ class DynamicProviderRegistry:
         self.retire()
         refresh_tasks = tuple(operation.task for operation in self._owned_refresh_operations)
         if refresh_tasks:
-            await asyncio.gather(*refresh_tasks, return_exceptions=True)
+            for refresh_task in refresh_tasks:
+                await refresh_task.wait()
         discovery_tasks = tuple(self._discovery_tasks)
         if discovery_tasks:
-            await asyncio.gather(
+            await anyio.gather(
                 *(self._cancel_and_drain_discovery(task) for task in discovery_tasks),
-                return_exceptions=True,
             )
-        contained = sum(not task.done() for task in self._discovery_tasks)
+        for task in discovery_tasks:
+            if task_done(task):
+                self._finish_discovery(task)
+        contained = len(self._discovery_tasks)
         return ProviderRegistryCloseResult(
             drained=contained == 0,
             contained_discovery_tasks=contained,
@@ -419,9 +432,10 @@ class DynamicProviderRegistry:
         allow_network: bool,
         revision: int,
     ) -> ProviderRefreshResult:
-        callback_task: asyncio.Task[ProviderModelSnapshot] | None = None
+        callback_task: BackgroundTask[ProviderModelSnapshot] | None = None
         try:
-            callback_task = asyncio.create_task(
+            callback_task = start_task(
+                self.task_group,
                 self._discover_snapshot(
                     provider,
                     signal,
@@ -430,15 +444,15 @@ class DynamicProviderRegistry:
                 name=f"tau-provider-discovery:{token.source_id}:{token.provider_id}",
             )
             self._discovery_tasks.add(callback_task)
-            callback_task.add_done_callback(self._finish_discovery)
-            snapshot = await asyncio.shield(callback_task)
+            start_task(self.task_group, self._track_discovery(callback_task))
+            snapshot = await await_task(callback_task)
             if not isinstance(snapshot, ProviderModelSnapshot):
                 raise TypeError("refresh must return ProviderModelSnapshot")
             candidate = provider.with_snapshot(snapshot)
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             signal.cancel()
             if callback_task is not None:
-                await self._cancel_and_drain_discovery(callback_task)
+                await shield(self._cancel_and_drain_discovery(callback_task))
             self._record_diagnostic(token, "cancelled", "provider model refresh was cancelled")
             return ProviderRefreshResult("cancelled", self._current_provider(token), token)
         except Exception:
@@ -528,7 +542,7 @@ class DynamicProviderRegistry:
         if operation.cancellation_requested:
             return
         operation.cancellation_requested = True
-        if not operation.task.done():
+        if not task_done(operation.task):
             operation.task.cancel()
 
     def _detach_refresh_operation(
@@ -539,58 +553,59 @@ class DynamicProviderRegistry:
         if self._refresh_operations.get(key) is operation:
             self._refresh_operations.pop(key, None)
 
-    def _finish_refresh(
+    async def _finish_refresh(
         self,
         key: tuple[ProviderLayerToken, bool],
         operation: _RefreshOperation,
-        task: asyncio.Task[ProviderRefreshResult],
     ) -> None:
+        await shield(operation.task.wait())
         self._detach_refresh_operation(key, operation)
         self._owned_refresh_operations.discard(operation)
-        _consume_refresh_task_result(task)
 
-    def _finish_discovery(self, task: asyncio.Task[ProviderModelSnapshot]) -> None:
+    async def _track_discovery(self, task: BackgroundTask[ProviderModelSnapshot]) -> None:
+        await shield(task.wait())
+        self._finish_discovery(task)
+
+    def _finish_discovery(self, task: BackgroundTask[ProviderModelSnapshot]) -> None:
         self._discovery_tasks.discard(task)
         self._discovery_cancellation_deadlines.pop(task, None)
-        _consume_task_result(task)
+        _SUPERVISED_DISCOVERY_TASKS.discard(task)
 
     def _request_discovery_cancellation(
         self,
-        task: asyncio.Task[ProviderModelSnapshot],
+        task: BackgroundTask[ProviderModelSnapshot],
     ) -> float:
         deadline = self._discovery_cancellation_deadlines.get(task)
         if deadline is not None:
             return deadline
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + PROVIDER_DISCOVERY_CANCELLATION_TIMEOUT_SECONDS
+        deadline = anyio.current_time() + PROVIDER_DISCOVERY_CANCELLATION_TIMEOUT_SECONDS
         self._discovery_cancellation_deadlines[task] = deadline
         # A callback may still be in ordinary finally cleanup when the bounded
         # close interval ends. Give it a process-rooted supervisor before the
         # cancellation request so dropping the outgoing runtime cannot let the
         # still-pending task and its generation owner be garbage-collected.
         _SUPERVISED_DISCOVERY_TASKS.add(task)
-        task.add_done_callback(_release_supervised_discovery)
         task.cancel()
         return deadline
 
     async def _cancel_and_drain_discovery(
         self,
-        task: asyncio.Task[ProviderModelSnapshot],
+        task: BackgroundTask[ProviderModelSnapshot],
     ) -> bool:
         """Request cancellation once and await only the containment remainder."""
-        if task.done():
+        if task_done(task):
             return True
         deadline = self._request_discovery_cancellation(task)
-        remaining = deadline - asyncio.get_running_loop().time()
+        remaining = deadline - anyio.current_time()
         if remaining <= 0:
-            return task.done()
+            return task_done(task)
         try:
-            async with asyncio.timeout(remaining):
-                await asyncio.shield(task)
+            with anyio.fail_after(remaining):
+                await await_task(task)
         except TimeoutError:
-            return task.done()
-        except asyncio.CancelledError:
-            if task.done():
+            return task_done(task)
+        except anyio.get_cancelled_exc_class():
+            if task_done(task):
                 return True
             # This owner was itself cancelled. Shielding keeps the callback
             # supervised and avoids injecting a second cancellation into its
@@ -622,23 +637,6 @@ async def _await_snapshot(
     value: Awaitable[ProviderModelSnapshot],
 ) -> ProviderModelSnapshot:
     return await value
-
-
-def _release_supervised_discovery(task: asyncio.Task[ProviderModelSnapshot]) -> None:
-    """Release the process-owned strong reference after actual completion."""
-    _SUPERVISED_DISCOVERY_TASKS.discard(task)
-
-
-def _consume_refresh_task_result(task: asyncio.Task[ProviderRefreshResult]) -> None:
-    """Retrieve an owned refresh result after all publication logic completed."""
-    with suppress(asyncio.CancelledError):
-        task.exception()
-
-
-def _consume_task_result(task: asyncio.Task[ProviderModelSnapshot]) -> None:
-    """Retrieve a detached cancelled discovery result without publishing it."""
-    with suppress(asyncio.CancelledError):
-        task.exception()
 
 
 def _source_id(value: str) -> str:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import secrets
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -12,7 +11,8 @@ from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
-import httpx
+import anyio
+import httpx2
 
 from tau_agent.harness import SimpleCancellationToken
 from tau_agent.messages import TextContent, UserMessage
@@ -27,6 +27,7 @@ from tau_agent.types import JSONValue
 from tau_ai.env import DEFAULT_OPENAI_COMPATIBLE_TIMEOUT_SECONDS, OpenAICompatibleConfig
 from tau_ai.http import create_async_client
 from tau_ai.openai_compatible import OpenAICompatibleProvider
+from tau_coding._tasks import BackgroundTask, cancellation_error, shield, start_task, task_scope
 from tau_coding.credentials import CredentialStore, FileCredentialStore, credentials_path
 from tau_coding.extensions.providers import (
     DynamicProvider,
@@ -165,7 +166,7 @@ class LlamaCppService:
         state_store: LlamaCppStateStore | None = None,
         credential_store: CredentialStore | None = None,
         environment: Mapping[str, str] | None = None,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
         timeout_seconds: float = DEFAULT_LLAMA_CPP_TIMEOUT_SECONDS,
         register_provider: Callable[[DynamicProvider], None] | None = None,
         update_provider: Callable[[DynamicProvider], bool] | None = None,
@@ -333,7 +334,7 @@ class LlamaCppService:
                 health=health_state,
                 router_capability=capability,
             )
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             raise
         except LlamaCppError as exc:
             self._last_error = exc
@@ -342,14 +343,14 @@ class LlamaCppService:
             error = LlamaCppError(str(exc))
             self._last_error = error
             raise error from exc
-        except httpx.TimeoutException as exc:
+        except httpx2.TimeoutException as exc:
             error = LlamaCppError(
                 f"Timed out connecting to llama.cpp at {self.endpoint.server_root}. "
                 f"Check the server and retry. Router setup: {LLAMA_CPP_SERVER_GUIDE_URL}"
             )
             self._last_error = error
             raise error from exc
-        except httpx.HTTPError as exc:
+        except httpx2.HTTPError as exc:
             error = LlamaCppError(
                 f"Could not connect to llama.cpp at {self.endpoint.server_root}. "
                 f"Start llama-server and retry. Router setup: {LLAMA_CPP_SERVER_GUIDE_URL}"
@@ -358,7 +359,7 @@ class LlamaCppService:
             raise error from exc
         finally:
             if owned_client:
-                await client.aclose()
+                await shield(client.aclose())
 
     async def configure(
         self,
@@ -510,7 +511,7 @@ class LlamaCppService:
             self._save_discovery(discovery)
             self._publish_provider()
             return LocalOperationResult(backend_status=self._status_from_discovery(discovery))
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             return LocalOperationResult(cancelled=True)
         except LlamaCppError as exc:
             return LocalOperationResult(
@@ -525,7 +526,7 @@ class LlamaCppService:
         try:
             auth = await _resolve_auth_for_backend(self)
             discovery = await self.discover(auth, signal=context.signal)
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             return LocalOperationResult(cancelled=True)
         except LlamaCppError as exc:
             return LocalOperationResult(
@@ -651,15 +652,15 @@ class LlamaCppService:
                     "The router did not reach a loaded state. Refresh before retrying.", models
                 )
             return await self._publish_router_models(models, message=f"Loaded {model_id}.")
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             if cancel_target is not None:
                 return await self._cancel_router_mutation(client, headers, cancel_target)
             return await self._reconcile_cancelled(client, headers)
-        except (httpx.HTTPError, LlamaCppRouterError, TimeoutError) as exc:
+        except (httpx2.HTTPError, LlamaCppRouterError, TimeoutError) as exc:
             return await self._reconcile_after_router_failure(client, headers, exc)
         finally:
             if owned:
-                await client.aclose()
+                await shield(client.aclose())
 
     async def unload_model(
         self, model_id: str, context: LocalOperationContext
@@ -699,101 +700,107 @@ class LlamaCppService:
                 client, headers, model_id, {"unloaded", "failed"}, context
             )
             return await self._publish_router_models(models, message=f"Unloaded {model_id}.")
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             return await self._reconcile_cancelled(client, headers)
-        except (httpx.HTTPError, LlamaCppRouterError, TimeoutError) as exc:
+        except (httpx2.HTTPError, LlamaCppRouterError, TimeoutError) as exc:
             return await self._reconcile_after_router_failure(client, headers, exc)
         finally:
             if owned:
-                await client.aclose()
+                await shield(client.aclose())
 
     async def download_model(
         self, model_id: str, context: LocalOperationContext
     ) -> LocalOperationResult:
         """Request one exact server-side repository download after confirmation."""
-        try:
-            model_id = validate_repository_reference(model_id)
-        except HuggingFaceSearchError as exc:
-            return LocalOperationResult(
-                diagnostics=(LocalDiagnostic(str(exc), "error", "download"),)
-            )
-        prepared = await self._prepare_router_operation(context)
-        if isinstance(prepared, LocalOperationResult):
-            return prepared
-        client, owned, headers = prepared
-        mutation_started = False
-        progress_task: asyncio.Task[None] | None = None
-        try:
-            if context.confirmation is None:
-                size = self._download_sizes.get(model_id)
-                size_detail = (
-                    f"Download size: {_format_bytes(size)}."
-                    if size is not None
-                    else "Download size is unavailable until the server reports transfer progress."
-                )
+        async with task_scope() as task_group:
+            try:
+                model_id = validate_repository_reference(model_id)
+            except HuggingFaceSearchError as exc:
                 return LocalOperationResult(
-                    confirmation=LocalConfirmationRequest(
-                        f"Download {model_id!r} on the shared llama.cpp server? "
-                        f"{size_detail} The download continues if this modal is closed.",
-                        (
-                            LocalConfirmationChoice("download", "Start server-side download"),
-                            LocalConfirmationChoice("cancel", "Cancel"),
-                        ),
-                    )
+                    diagnostics=(LocalDiagnostic(str(exc), "error", "download"),)
                 )
-            if context.confirmation == "cancel":
-                return LocalOperationResult(cancelled=True)
-            if context.confirmation != "download":
-                return self._router_failure("Downloading requires explicit confirmation.")
-            progress_task = asyncio.create_task(
-                watch_router_download_progress(
+            prepared = await self._prepare_router_operation(context)
+            if isinstance(prepared, LocalOperationResult):
+                return prepared
+            client, owned, headers = prepared
+            mutation_started = False
+            progress_task: BackgroundTask[None] | None = None
+            try:
+                if context.confirmation is None:
+                    size = self._download_sizes.get(model_id)
+                    size_detail = (
+                        f"Download size: {_format_bytes(size)}."
+                        if size is not None
+                        else (
+                            "Download size is unavailable until the server reports "
+                            "transfer progress."
+                        )
+                    )
+                    return LocalOperationResult(
+                        confirmation=LocalConfirmationRequest(
+                            f"Download {model_id!r} on the shared llama.cpp server? "
+                            f"{size_detail} The download continues if this modal is closed.",
+                            (
+                                LocalConfirmationChoice("download", "Start server-side download"),
+                                LocalConfirmationChoice("cancel", "Cancel"),
+                            ),
+                        )
+                    )
+                if context.confirmation == "cancel":
+                    return LocalOperationResult(cancelled=True)
+                if context.confirmation != "download":
+                    return self._router_failure("Downloading requires explicit confirmation.")
+                progress_task = start_task(
+                    task_group,
+                    watch_router_download_progress(
+                        client,
+                        self.endpoint.server_root,
+                        headers,
+                        model_id,
+                        lambda downloaded, total: context.report_progress(
+                            _download_progress(model_id, downloaded, total)
+                        ),
+                    ),
+                )
+                mutation_started = True
+                await mutate_router_model(
                     client,
                     self.endpoint.server_root,
                     headers,
+                    action="download",
+                    model_id=model_id,
+                )
+                models = await self._wait_for_router_state(
+                    client,
+                    headers,
                     model_id,
-                    lambda downloaded, total: context.report_progress(
-                        _download_progress(model_id, downloaded, total)
-                    ),
+                    {"unloaded", "loaded", "sleeping", "failed"},
+                    context,
+                    minimum_polls=2,
+                    timeout_seconds=LLAMA_CPP_ROUTER_DOWNLOAD_TIMEOUT_SECONDS,
                 )
-            )
-            mutation_started = True
-            await mutate_router_model(
-                client,
-                self.endpoint.server_root,
-                headers,
-                action="download",
-                model_id=model_id,
-            )
-            models = await self._wait_for_router_state(
-                client,
-                headers,
-                model_id,
-                {"unloaded", "loaded", "sleeping", "failed"},
-                context,
-                minimum_polls=2,
-                timeout_seconds=LLAMA_CPP_ROUTER_DOWNLOAD_TIMEOUT_SECONDS,
-            )
-            reconciled = _router_model(models, model_id)
-            if reconciled is None or reconciled.state == "failed":
-                return self._router_failure(
-                    "The server-side download did not complete. Refresh before retrying.", models
+                reconciled = _router_model(models, model_id)
+                if reconciled is None or reconciled.state == "failed":
+                    return self._router_failure(
+                        "The server-side download did not complete. Refresh before retrying.",
+                        models,
+                    )
+                return await self._publish_router_models(
+                    models, message=f"Server-side download completed for {model_id}."
                 )
-            return await self._publish_router_models(
-                models, message=f"Server-side download completed for {model_id}."
-            )
-        except asyncio.CancelledError:
-            if mutation_started:
-                return await self._cancel_router_mutation(client, headers, model_id)
-            return await self._reconcile_cancelled(client, headers)
-        except (httpx.HTTPError, LlamaCppRouterError, TimeoutError) as exc:
-            return await self._reconcile_after_router_failure(client, headers, exc)
-        finally:
-            if progress_task is not None:
-                progress_task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await progress_task
-            if owned:
-                await client.aclose()
+            except anyio.get_cancelled_exc_class():
+                if mutation_started:
+                    return await self._cancel_router_mutation(client, headers, model_id)
+                return await self._reconcile_cancelled(client, headers)
+            except (httpx2.HTTPError, LlamaCppRouterError, TimeoutError) as exc:
+                return await self._reconcile_after_router_failure(client, headers, exc)
+            finally:
+                if progress_task is not None:
+                    progress_task.cancel()
+                    with suppress(anyio.get_cancelled_exc_class(), Exception):
+                        await shield(progress_task.wait())
+                if owned:
+                    await shield(client.aclose())
 
     async def search_models(
         self, query: str, context: LocalOperationContext
@@ -805,11 +812,11 @@ class LlamaCppService:
         token = discover_hf_token(self.environment)
         try:
             repositories = await search_gguf_repositories(client, query, token=token)
-        except (httpx.HTTPError, HuggingFaceSearchError) as exc:
+        except (httpx2.HTTPError, HuggingFaceSearchError) as exc:
             return LocalOperationResult(diagnostics=(LocalDiagnostic(str(exc), "error", "search"),))
         finally:
             if owned:
-                await client.aclose()
+                await shield(client.aclose())
         for repository in repositories:
             for variant in repository.variants:
                 if variant.size_bytes is not None:
@@ -851,7 +858,7 @@ class LlamaCppService:
 
     async def _prepare_router_operation(
         self, context: LocalOperationContext
-    ) -> tuple[httpx.AsyncClient, bool, Mapping[str, str]] | LocalOperationResult:
+    ) -> tuple[httpx2.AsyncClient, bool, Mapping[str, str]] | LocalOperationResult:
         if context.cancelled:
             return LocalOperationResult(cancelled=True)
         if not self._router_capability.compatible:
@@ -865,7 +872,7 @@ class LlamaCppService:
 
     async def _wait_for_router_state(
         self,
-        client: httpx.AsyncClient,
+        client: httpx2.AsyncClient,
         headers: Mapping[str, str],
         model_id: str,
         terminal: set[str],
@@ -874,11 +881,11 @@ class LlamaCppService:
         minimum_polls: int = 1,
         timeout_seconds: float = LLAMA_CPP_ROUTER_RECONCILE_TIMEOUT_SECONDS,
     ) -> tuple[RouterModel, ...]:
-        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        deadline = anyio.current_time() + timeout_seconds
         polls = 0
         while True:
             if context.cancelled:
-                raise asyncio.CancelledError
+                raise await cancellation_error()
             models = await list_router_models(client, self.endpoint.server_root, headers)
             await self._publish_router_models(models)
             polls += 1
@@ -887,9 +894,9 @@ class LlamaCppService:
                 context.report_progress(_router_progress(model))
                 if model.state in terminal and polls >= minimum_polls:
                     return models
-            if asyncio.get_running_loop().time() >= deadline:
+            if anyio.current_time() >= deadline:
                 raise TimeoutError("router reconciliation timed out")
-            await asyncio.sleep(LLAMA_CPP_ROUTER_POLL_SECONDS)
+            await anyio.sleep(LLAMA_CPP_ROUTER_POLL_SECONDS)
 
     async def _publish_router_models(
         self,
@@ -915,12 +922,12 @@ class LlamaCppService:
 
     async def _cancel_router_mutation(
         self,
-        client: httpx.AsyncClient,
+        client: httpx2.AsyncClient,
         headers: Mapping[str, str],
         model_id: str,
     ) -> LocalOperationResult:
         with suppress(Exception):
-            await asyncio.shield(
+            await shield(
                 mutate_router_model(
                     client,
                     self.endpoint.server_root,
@@ -932,12 +939,10 @@ class LlamaCppService:
         return await self._reconcile_cancelled(client, headers)
 
     async def _reconcile_cancelled(
-        self, client: httpx.AsyncClient, headers: Mapping[str, str]
+        self, client: httpx2.AsyncClient, headers: Mapping[str, str]
     ) -> LocalOperationResult:
         try:
-            models = await asyncio.shield(
-                list_router_models(client, self.endpoint.server_root, headers)
-            )
+            models = await shield(list_router_models(client, self.endpoint.server_root, headers))
             await self._publish_router_models(models)
             return LocalOperationResult(
                 backend_status=self._status_from_router(models), cancelled=True
@@ -958,7 +963,7 @@ class LlamaCppService:
 
     async def _reconcile_after_router_failure(
         self,
-        client: httpx.AsyncClient,
+        client: httpx2.AsyncClient,
         headers: Mapping[str, str],
         error: BaseException,
     ) -> LocalOperationResult:
@@ -1363,11 +1368,11 @@ class LlamaCppService:
                     return True, "Streaming chat completions accepted."
                 if isinstance(event, AssistantErrorEvent):
                     return False, f"Streaming chat completions failed: {event.error.text}"
-        except httpx.HTTPError:
+        except httpx2.HTTPError:
             return False, "Streaming chat completions could not be reached."
         finally:
             if owned_client:
-                await provider.aclose()
+                await shield(provider.aclose())
         return False, "The server did not accept a streaming completion."
 
     async def _probe_tools(
@@ -1418,11 +1423,11 @@ class LlamaCppService:
                     return True, "Tool calls supported."
                 if isinstance(event, AssistantErrorEvent):
                     return False, f"Tool-call probe failed: {event.error.text}"
-        except httpx.HTTPError:
+        except httpx2.HTTPError:
             return False, "Tool-call compatibility could not be checked."
         finally:
             if owned_client:
-                await provider.aclose()
+                await shield(provider.aclose())
         return False, (
             "Streaming works, but the model did not emit a tool call. Use a tool-capable "
             "instruct GGUF and a compatible llama.cpp chat template."
@@ -1430,7 +1435,7 @@ class LlamaCppService:
 
     async def _detect_router_safely(
         self,
-        client: httpx.AsyncClient,
+        client: httpx2.AsyncClient,
         headers: Mapping[str, str],
     ) -> RouterCapability:
         try:
@@ -1446,7 +1451,7 @@ class LlamaCppService:
 
     async def _inputs_from_props(
         self,
-        client: httpx.AsyncClient,
+        client: httpx2.AsyncClient,
         headers: Mapping[str, str],
         model: ProviderModel,
     ) -> ProviderModel:
@@ -1458,9 +1463,9 @@ class LlamaCppService:
         """
         try:
             response = await client.get(self.endpoint.server_root + "/props", headers=dict(headers))
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             raise
-        except httpx.HTTPError:
+        except httpx2.HTTPError:
             return model
         if response.status_code != 200:
             return model
@@ -1469,18 +1474,18 @@ class LlamaCppService:
 
     async def _get(
         self,
-        client: httpx.AsyncClient,
+        client: httpx2.AsyncClient,
         url: str,
         headers: Mapping[str, str],
         signal: CancellationToken | None,
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         if signal is not None and signal.is_cancelled():
-            raise asyncio.CancelledError
+            raise await cancellation_error()
         try:
             response = await client.get(url, headers=dict(headers))
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             raise
-        except httpx.TimeoutException:
+        except httpx2.TimeoutException:
             raise
         if response.status_code in {401, 403}:
             raise _HttpFailure(
@@ -1546,14 +1551,14 @@ async def _resolve_auth_for_backend(service: LlamaCppService) -> ResolvedProvide
     )
 
 
-def _safe_json(response: httpx.Response) -> object:
+def _safe_json(response: httpx2.Response) -> object:
     try:
         return response.json()
     except ValueError:
         return None
 
 
-def _json_object(response: httpx.Response, endpoint: str) -> Mapping[str, object]:
+def _json_object(response: httpx2.Response, endpoint: str) -> Mapping[str, object]:
     payload = _safe_json(response)
     if not isinstance(payload, Mapping):
         raise LlamaCppError(f"llama.cpp {endpoint} returned malformed JSON.")

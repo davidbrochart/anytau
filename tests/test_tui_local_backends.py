@@ -1,13 +1,14 @@
 """Textual lifecycle tests for the provider-neutral local-backend host."""
 
-import asyncio
 from io import StringIO
 
+import anyio
 import pytest
 from anytext.app import App
 from anytext.widgets import Input, Label, ListView, ProgressBar, Select, Static
 from rich.console import Console
 
+from tau_coding._tasks import start_task, task_done
 from tau_coding.extensions import (
     DynamicProvider,
     DynamicProviderRegistry,
@@ -41,11 +42,6 @@ from tau_coding.tui.local_backends import (
 pytestmark = pytest.mark.anyio
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 class _Host(App[None]):
     def compose(self):
         yield Static("host")
@@ -53,6 +49,7 @@ class _Host(App[None]):
 
 def _registry(
     *,
+    task_group=None,
     refresh=None,
     reset=None,
     load_model=None,
@@ -60,7 +57,7 @@ def _registry(
     download_model=None,
     recommended: bool = False,
 ) -> LocalBackendRegistry:
-    providers = DynamicProviderRegistry(generation_id="generation")
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     providers.register(
         "source",
         DynamicProvider(
@@ -105,8 +102,8 @@ def _registry(
     return registry
 
 
-async def test_single_backend_is_preselected_but_requires_explicit_confirmation() -> None:
-    registry = _registry(recommended=True)
+async def test_single_backend_is_preselected_but_requires_explicit_confirmation(task_group) -> None:
+    registry = _registry(recommended=True, task_group=task_group)
     selected: list[str | None] = []
     app = _Host()
 
@@ -132,8 +129,8 @@ async def test_single_backend_is_preselected_but_requires_explicit_confirmation(
     await registry.aclose()
 
 
-async def test_backend_open_auto_refreshes_and_renders_clickable_models() -> None:
-    refreshed = asyncio.Event()
+async def test_backend_open_auto_refreshes_and_renders_clickable_models(task_group) -> None:
+    refreshed = anyio.Event()
 
     async def refresh(context):
         del context
@@ -160,7 +157,7 @@ async def test_backend_open_auto_refreshes_and_renders_clickable_models() -> Non
             committed=True,
         )
 
-    registry = _registry(refresh=refresh, load_model=load_model)
+    registry = _registry(refresh=refresh, load_model=load_model, task_group=task_group)
     app = _Host()
 
     async with app.run_test() as pilot:
@@ -199,9 +196,9 @@ async def test_backend_open_auto_refreshes_and_renders_clickable_models() -> Non
     await registry.aclose()
 
 
-async def test_download_progress_renders_fraction_and_remaining_detail() -> None:
-    started = asyncio.Event()
-    release = asyncio.Event()
+async def test_download_progress_renders_fraction_and_remaining_detail(task_group) -> None:
+    started = anyio.Event()
+    release = anyio.Event()
 
     async def refresh(context):
         del context
@@ -225,7 +222,7 @@ async def test_download_progress_renders_fraction_and_remaining_detail() -> None
         await release.wait()
         return LocalOperationResult(message="Download complete.", committed=True)
 
-    registry = _registry(refresh=refresh, download_model=download_model)
+    registry = _registry(refresh=refresh, download_model=download_model, task_group=task_group)
     app = _Host()
 
     async with app.run_test() as pilot:
@@ -264,7 +261,7 @@ async def test_download_progress_renders_fraction_and_remaining_detail() -> None
     await registry.aclose()
 
 
-async def test_clicking_loaded_model_uses_exact_model_id() -> None:
+async def test_clicking_loaded_model_uses_exact_model_id(task_group) -> None:
     async def refresh(context):
         del context
         return LocalBackendStatus(
@@ -277,7 +274,7 @@ async def test_clicking_loaded_model_uses_exact_model_id() -> None:
         )
 
     used: list[tuple[str, str]] = []
-    registry = _registry(refresh=refresh)
+    registry = _registry(refresh=refresh, task_group=task_group)
     app = _Host()
 
     async def use(provider_id: str, model_id: str) -> None:
@@ -381,9 +378,11 @@ async def test_configuration_screen_renders_text_secret_and_choice_fields() -> N
         assert app.screen.query_one("#local-config-input-2", Select)
 
 
-async def test_closing_download_modal_detaches_and_reopen_offers_explicit_cancel() -> None:
-    entered = asyncio.Event()
-    cancelled = asyncio.Event()
+async def test_closing_download_modal_detaches_and_reopen_offers_explicit_cancel(
+    task_group,
+) -> None:
+    entered = anyio.Event()
+    cancelled = anyio.Event()
 
     async def refresh(context):
         del context
@@ -398,11 +397,11 @@ async def test_closing_download_modal_detaches_and_reopen_offers_explicit_cancel
         context.report_progress(LocalProgress("Downloading owner/repo:Q4_K_M…"))
         entered.set()
         try:
-            await asyncio.Event().wait()
+            await anyio.Event().wait()
         finally:
             cancelled.set()
 
-    registry = _registry(refresh=refresh, download_model=download_model)
+    registry = _registry(refresh=refresh, download_model=download_model, task_group=task_group)
     app = _Host()
 
     async with app.run_test() as pilot:
@@ -422,7 +421,7 @@ async def test_closing_download_modal_detaches_and_reopen_offers_explicit_cancel
         await pilot.pause()
 
         assert cancelled.is_set() is False
-        assert worker.done() is False
+        assert not task_done(worker)
         assert registry.operation_running("backend", "download_model") is True
 
         reopened = LocalBackendScreen(registry, "backend", theme=TAU_DARK_THEME)
@@ -451,9 +450,9 @@ async def test_closing_download_modal_detaches_and_reopen_offers_explicit_cancel
     await registry.aclose()
 
 
-async def test_detached_download_completion_immediately_shows_model_available() -> None:
-    entered = asyncio.Event()
-    release = asyncio.Event()
+async def test_detached_download_completion_immediately_shows_model_available(task_group) -> None:
+    entered = anyio.Event()
+    release = anyio.Event()
     completed = False
 
     def status() -> LocalBackendStatus:
@@ -485,7 +484,7 @@ async def test_detached_download_completion_immediately_shows_model_available() 
             committed=True,
         )
 
-    registry = _registry(refresh=refresh, download_model=download_model)
+    registry = _registry(refresh=refresh, download_model=download_model, task_group=task_group)
     app = _Host()
 
     async with app.run_test() as pilot:
@@ -518,7 +517,7 @@ async def test_detached_download_completion_immediately_shows_model_available() 
         release.set()
         await worker
         for _ in range(20):
-            await asyncio.sleep(0.05)
+            await anyio.sleep(0.05)
             await pilot.pause()
             current_label = (
                 reopened.query_one("#local-model-list", ListView)
@@ -550,21 +549,21 @@ async def test_detached_download_completion_immediately_shows_model_available() 
     await registry.aclose()
 
 
-async def test_unmount_cancels_backend_work_without_late_updates() -> None:
-    entered = asyncio.Event()
-    cancelled = asyncio.Event()
+async def test_unmount_cancels_backend_work_without_late_updates(task_group) -> None:
+    entered = anyio.Event()
+    cancelled = anyio.Event()
 
     async def refresh(context):
         del context
         entered.set()
         try:
-            await asyncio.Event().wait()
+            await anyio.Event().wait()
         finally:
             cancelled.set()
 
-    registry = _registry(refresh=refresh)
+    registry = _registry(refresh=refresh, task_group=task_group)
     screen = LocalBackendScreen(registry, "backend", theme=TAU_DARK_THEME)
-    screen._worker = asyncio.create_task(screen._run_operation("refresh", None, None))
+    screen._worker = start_task(task_group, screen._run_operation("refresh", None, None))
 
     await entered.wait()
     screen.on_unmount()
@@ -575,8 +574,10 @@ async def test_unmount_cancels_backend_work_without_late_updates() -> None:
     await registry.aclose()
 
 
-async def test_reset_and_use_are_rechecked_after_the_host_becomes_idle() -> None:
-    registry = _registry(reset=lambda context: LocalBackendStatus(state="ready"))
+async def test_reset_and_use_are_rechecked_after_the_host_becomes_idle(task_group) -> None:
+    registry = _registry(
+        reset=lambda context: LocalBackendStatus(state="ready"), task_group=task_group
+    )
     idle = False
     used: list[tuple[str, str]] = []
     app = _Host()

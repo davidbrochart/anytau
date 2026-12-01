@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ssl
-from asyncio import sleep
 
-import httpx
+import httpx2
+from anyio import sleep
 
 from tau_agent.types import JSONValue
 from tau_ai._provider_events import ProviderRetryEvent
@@ -18,7 +18,7 @@ RETRY_BASE_DELAY_SECONDS = 0.25
 # httpcore's anyio backend only maps ssl.SSLError during the TLS handshake (to
 # ConnectError), so post-handshake record errors such as
 # SSLV3_ALERT_BAD_RECORD_MAC escape as raw ssl.SSLError.
-RETRYABLE_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (httpx.HTTPError, ssl.SSLError)
+RETRYABLE_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (httpx2.HTTPError, ssl.SSLError)
 
 
 def retry_delay_seconds(attempt: int, *, max_delay_seconds: float) -> float:

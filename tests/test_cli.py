@@ -2,9 +2,8 @@ import re
 from pathlib import Path
 
 import pytest
-from typer.testing import CliRunner
 
-from conftest import isolate_home
+from conftest import invoke_cli, isolate_home
 from pi_event_helpers import assistant_done, assistant_error, assistant_start, text_delta
 from tau_agent import AssistantMessage, UserMessage
 from tau_agent.session import JsonlSessionStorage, MessageEntry, ModelChangeEntry
@@ -50,14 +49,7 @@ def _collapse_ws(value: str) -> str:
 
 
 def _panel_text(value: str) -> str:
-    """Strip ANSI escapes and Rich/Click panel borders, then collapse whitespace.
-
-    Typer renders ``BadParameter`` errors inside a bordered panel whose box-drawing
-    characters and line-wrapping can split a single message across lines. On CI
-    (no real TTY) Rich/Click also emit ANSI color codes around the wrapped border,
-    so the ANSI escapes must be removed *before* the border characters, otherwise
-    leftover escapes keep "Available" and "models: qwen" from being contiguous.
-    """
+    """Strip ANSI escapes and Rich panel borders, then collapse whitespace."""
     no_ansi = _strip_ansi(value)
     borders = str.maketrans({ch: " " for ch in "│╭╮╰╯─"})
     return _collapse_ws(no_ansi.translate(borders))
@@ -111,14 +103,14 @@ def test_force_utf8_streams_leaves_utf8_streams_alone() -> None:
 def test_version_command(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "_current_version", lambda: "1.2.3")
 
-    result = CliRunner().invoke(app, ["--version"])
+    result = invoke_cli(app, ["--version"])
 
     assert result.exit_code == 0
     assert result.stdout.strip() == "tau 1.2.3"
 
 
 def test_help_lists_system_prompt_options() -> None:
-    result = CliRunner().invoke(app, ["--help"], env={"COLUMNS": "160"})
+    result = invoke_cli(app, ["--help"], env={"COLUMNS": "160"})
 
     output = re.sub(r"\s+", "", _strip_ansi(result.output))
     assert result.exit_code == 0
@@ -139,7 +131,7 @@ def test_install_command_installs_extension(
 
     monkeypatch.setattr(cli, "install_extension", fake_install)
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         ["install", "git:github.com/example/demo", "--force"],
     )
@@ -157,14 +149,14 @@ def test_install_command_reports_install_failure(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(cli, "install_extension", fail_install)
 
-    result = CliRunner().invoke(app, ["install", "git:github.com/example/demo"])
+    result = invoke_cli(app, ["install", "git:github.com/example/demo"])
 
     assert result.exit_code == 1
     assert "Could not install extension: clone failed" in result.output
 
 
 def test_install_command_requires_exactly_one_source() -> None:
-    result = CliRunner().invoke(app, ["install"])
+    result = invoke_cli(app, ["install"])
 
     assert result.exit_code == 2
     assert "Usage: tau install <source> [--force]" in _panel_text(result.output)
@@ -214,7 +206,7 @@ def test_unknown_user_prompt_path_is_forwarded_as_literal(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, [option, value, "--new-session"])
+    result = invoke_cli(app, [option, value, "--new-session"])
 
     assert result.exit_code == 0
     assert calls == [(expected_base, expected_append)]
@@ -227,7 +219,7 @@ def test_prompt_input_reports_invalid_utf8_file(
     prompt_path.write_bytes(b"\xff")
     monkeypatch.chdir(tmp_path)
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         ["--system-prompt", prompt_path.name, "--new-session"],
     )
@@ -255,7 +247,7 @@ def test_system_prompt_flags_are_parsed_before_positional_prompt(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         [
             "--print",
@@ -275,7 +267,7 @@ def test_system_prompt_flags_are_parsed_before_positional_prompt(
 
 
 def test_prompt_input_reports_existing_unreadable_path(tmp_path: Path) -> None:
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         ["--append-system-prompt", str(tmp_path), "--new-session"],
     )
@@ -307,7 +299,7 @@ def test_prompt_input_reports_path_inspection_error(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         ["--system-prompt", str(prompt_path), "--new-session"],
         env={"COLUMNS": "300"},
@@ -334,7 +326,7 @@ def test_system_prompt_flags_forward_to_resumed_tui(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         [
             "--session",
@@ -358,7 +350,7 @@ def test_version_command_does_not_check_for_updates(monkeypatch: pytest.MonkeyPa
         lambda: (_ for _ in ()).throw(AssertionError("no update check")),
     )
 
-    result = CliRunner().invoke(app, ["--version"])
+    result = invoke_cli(app, ["--version"])
 
     assert result.exit_code == 0
     assert result.stdout.strip() == "tau 1.2.3"
@@ -379,7 +371,7 @@ def test_update_command_upgrades_without_startup_check(monkeypatch: pytest.Monke
         ),
     )
 
-    result = CliRunner().invoke(app, ["update"])
+    result = invoke_cli(app, ["update"])
 
     assert result.exit_code == 0
     assert "Updated anytau" in result.stdout
@@ -400,7 +392,7 @@ def test_update_models_force_refreshes_catalog(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(cli, "refresh_models_dev_catalog", refresh_models)
 
-    result = CliRunner().invoke(app, ["update", "--models"])
+    result = invoke_cli(app, ["update", "--models"])
 
     assert result.exit_code == 0
     assert calls == [True]
@@ -420,7 +412,7 @@ def test_update_command_reports_windows_handoff_without_claiming_completion(
         ),
     )
 
-    result = CliRunner().invoke(app, ["update"])
+    result = invoke_cli(app, ["update"])
 
     assert result.exit_code == 0
     assert "scheduled" in result.stdout
@@ -435,7 +427,7 @@ def test_update_command_reports_installer_failures(monkeypatch: pytest.MonkeyPat
         lambda: UpdateResult(command=None, failures=("uv: not found", "pipx: not found")),
     )
 
-    result = CliRunner().invoke(app, ["update"])
+    result = invoke_cli(app, ["update"])
 
     assert result.exit_code == 1
     assert "Could not safely update Tau" in result.stderr
@@ -461,7 +453,7 @@ def test_print_mode_writes_update_notice_to_stderr(monkeypatch: pytest.MonkeyPat
     )
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["-p", "hello"])
+    result = invoke_cli(app, ["-p", "hello"])
 
     assert result.exit_code == 0
     assert "Tau 0.2.0 is available (installed: 0.1.0)" in result.stderr
@@ -486,7 +478,7 @@ def test_json_print_mode_suppresses_update_notice(monkeypatch: pytest.MonkeyPatc
     )
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["-p", "--mode", "json", "hello"])
+    result = invoke_cli(app, ["-p", "--mode", "json", "hello"])
 
     assert result.exit_code == 0
     assert result.stderr == ""
@@ -500,7 +492,7 @@ def test_utility_command_does_not_check_for_updates(monkeypatch: pytest.MonkeyPa
     )
     monkeypatch.setattr(cli.SessionManager, "list_sessions", lambda self: [])
 
-    result = CliRunner().invoke(app, ["sessions"])
+    result = invoke_cli(app, ["sessions"])
 
     assert result.exit_code == 0
     assert "No sessions found." in result.stdout
@@ -539,7 +531,7 @@ def test_cli_without_prompt_invokes_tui_runner(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, [])
+    result = invoke_cli(app, [])
 
     assert result.exit_code == 0
     assert calls == [(None, tmp_path, None, False, None, None, None)]
@@ -567,7 +559,7 @@ def test_tui_startup_does_not_wait_for_pypi_update_check(
     )
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, [])
+    result = invoke_cli(app, [])
 
     assert result.exit_code == 0
     assert [getattr(notice, "latest_version", None) for notice in notices] == ["9.9.9"]
@@ -611,7 +603,7 @@ def test_cli_prints_resume_hint_after_tui_exit(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, [])
+    result = invoke_cli(app, [])
 
     assert result.exit_code == 0
     assert result.stdout == "To resume this session: tau --session session-123\n"
@@ -627,7 +619,7 @@ def test_cli_suppresses_resume_hint_without_persisted_session(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, [])
+    result = invoke_cli(app, [])
 
     assert result.exit_code == 0
     assert result.stdout == ""
@@ -666,7 +658,7 @@ def test_cli_positional_prompt_invokes_tui_runner(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, ["explain this repo"])
+    result = invoke_cli(app, ["explain this repo"])
 
     assert result.exit_code == 0
     assert calls == [(None, tmp_path, None, False, None, None, "explain this repo")]
@@ -1144,7 +1136,7 @@ def test_print_mode_passes_exact_session_id_without_changing_output(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         ["--mode", mode, "--new-session", "--session-id", "worker-499", "hello"],
     )
@@ -1194,23 +1186,21 @@ def test_print_mode_passes_session_id_for_resume(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["--print", "--session", "session-123", "follow up"])
+    result = invoke_cli(app, ["--print", "--session", "session-123", "follow up"])
 
     assert result.exit_code == 0
     assert calls == [("follow up", "session-123")]
 
 
 def test_print_mode_rejects_session_and_new_session() -> None:
-    result = CliRunner().invoke(
-        app, ["--print", "--session", "session-123", "--new-session", "follow up"]
-    )
+    result = invoke_cli(app, ["--print", "--session", "session-123", "--new-session", "follow up"])
 
     assert result.exit_code == 2
     assert "--session and --new-session cannot be used together" in _strip_ansi(result.output)
 
 
 def test_print_mode_rejects_session_and_session_id() -> None:
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         ["--print", "--session", "session-123", "--session-id", "new-id", "follow up"],
     )
@@ -1231,14 +1221,14 @@ def test_print_mode_rejects_session_and_session_id() -> None:
     ],
 )
 def test_print_mode_rejects_invalid_session_id(session_id: str, error: str) -> None:
-    result = CliRunner().invoke(app, ["-p", "--session-id", session_id, "hello"])
+    result = invoke_cli(app, ["-p", "--session-id", session_id, "hello"])
 
     assert result.exit_code == 2
     assert error in _strip_ansi(result.output)
 
 
 def test_session_id_is_print_mode_only() -> None:
-    result = CliRunner().invoke(app, ["--session-id", "worker-499"])
+    result = invoke_cli(app, ["--session-id", "worker-499"])
 
     assert result.exit_code == 2
     assert "--session-id is only supported in print mode" in _strip_ansi(result.output)
@@ -1397,7 +1387,7 @@ def test_cli_exits_nonzero_when_print_mode_fails(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["-p", "hello"])
+    result = invoke_cli(app, ["-p", "hello"])
 
     assert result.exit_code == 1
 
@@ -1434,7 +1424,7 @@ def test_default_tui_invokes_tui_runner_with_flags(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         [
             "--cwd",
@@ -1455,7 +1445,7 @@ def test_default_tui_invokes_tui_runner_with_flags(
 
 
 def test_default_tui_rejects_session_with_new_session(tmp_path: Path) -> None:
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         [
             "--cwd",
@@ -1471,7 +1461,7 @@ def test_default_tui_rejects_session_with_new_session(tmp_path: Path) -> None:
 
 
 def test_legacy_resume_flag_errors_with_migration_hint(tmp_path: Path) -> None:
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         [
             "--cwd",
@@ -1488,7 +1478,7 @@ def test_legacy_resume_flag_errors_with_migration_hint(tmp_path: Path) -> None:
 
 
 def test_legacy_prompt_flag_errors_with_migration_hint() -> None:
-    result = CliRunner().invoke(app, ["--prompt", "hello"])
+    result = invoke_cli(app, ["--prompt", "hello"])
 
     assert result.exit_code != 0
     output = _strip_ansi(result.output)
@@ -1497,7 +1487,7 @@ def test_legacy_prompt_flag_errors_with_migration_hint() -> None:
 
 
 def test_legacy_output_flag_errors_with_migration_hint() -> None:
-    result = CliRunner().invoke(app, ["-p", "--output", "json", "hello"])
+    result = invoke_cli(app, ["-p", "--output", "json", "hello"])
 
     assert result.exit_code != 0
     output = _strip_ansi(result.output)
@@ -1505,7 +1495,7 @@ def test_legacy_output_flag_errors_with_migration_hint() -> None:
 
 
 def test_legacy_extension_short_flag_errors_with_migration_hint(tmp_path: Path) -> None:
-    result = CliRunner().invoke(app, ["-x", str(tmp_path)])
+    result = invoke_cli(app, ["-x", str(tmp_path)])
 
     assert result.exit_code != 0
     output = _strip_ansi(result.output)
@@ -1530,14 +1520,14 @@ def test_mode_flag_alone_triggers_print_mode(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["--mode", "json", "hello"])
+    result = invoke_cli(app, ["--mode", "json", "hello"])
 
     assert result.exit_code == 0
     assert calls == [("hello", PrintOutputMode.json)]
 
 
 def test_print_mode_requires_a_prompt() -> None:
-    result = CliRunner().invoke(app, ["-p"])
+    result = invoke_cli(app, ["-p"])
 
     assert result.exit_code != 0
     assert "Usage: tau --print" in _strip_ansi(result.output)
@@ -1561,7 +1551,7 @@ def test_print_mode_merges_piped_stdin_into_prompt(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["-p", "Summarize"], input="piped content\n")
+    result = invoke_cli(app, ["-p", "Summarize"], input="piped content\n")
 
     assert result.exit_code == 0
     assert calls == ["piped content\n\n\nSummarize"]
@@ -1585,7 +1575,7 @@ def test_print_mode_accepts_stdin_only_prompt(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["-p"], input="piped content\n")
+    result = invoke_cli(app, ["-p"], input="piped content\n")
 
     assert result.exit_code == 0
     assert calls == ["piped content\n"]
@@ -1608,7 +1598,7 @@ def test_export_flag_invokes_exporter(
 
     monkeypatch.setattr(cli, "export_session_command", fake_export_session_command)
 
-    result = CliRunner().invoke(app, ["--export", "session-1", str(output_path)])
+    result = invoke_cli(app, ["--export", "session-1", str(output_path)])
 
     assert result.exit_code == 0
     assert calls == [("session-1", output_path, None)]
@@ -1616,14 +1606,14 @@ def test_export_flag_invokes_exporter(
 
 
 def test_export_flag_rejects_combination_with_print() -> None:
-    result = CliRunner().invoke(app, ["--export", "-p", "session-1"])
+    result = invoke_cli(app, ["--export", "-p", "session-1"])
 
     assert result.exit_code != 0
     assert "--export cannot be combined with --print/--mode" in _strip_ansi(result.output)
 
 
 def test_version_short_flag_prints_version() -> None:
-    result = CliRunner().invoke(app, ["-v"])
+    result = invoke_cli(app, ["-v"])
 
     assert result.exit_code == 0
     assert result.stdout.startswith("tau ")
@@ -1648,10 +1638,10 @@ def _constrained_provider_settings() -> ProviderSettings:
 def test_panel_text_strips_ansi_and_borders() -> None:
     """``_panel_text`` must strip ANSI escapes *and* panel borders before matching.
 
-    On CI (no real TTY) Rich/Click emit ANSI color codes around the wrapped panel
+    On CI (no real TTY) Rich can emit ANSI color codes around the wrapped panel
     border, so ``Available`` and ``models: qwen`` get split by escape sequences.
     This guards the helper used by the bad-model regression tests regardless of
-    the local CliRunner's rendering mode. See issue #265.
+    the local console rendering mode. See issue #265.
     """
     ci_style = (
         "\x1b[33mUsage: \x1b[0mtau [OPTIONS] ...\n"
@@ -1687,10 +1677,9 @@ def test_tui_surfaces_bad_model_as_clean_error(
     monkeypatch.setattr(tui_app, "load_provider_settings", lambda *args, **kwargs: settings)
 
     monkeypatch.setattr(cli, "_require_interactive_terminal", lambda: None)
-    result = CliRunner().invoke(app, ["--model", "llama", "--provider", "local"])
+    result = invoke_cli(app, ["--model", "llama", "--provider", "local"])
 
-    # A clean BadParameter exits 2 (Typer's convention) and includes the
-    # actionable message listing valid models for the provider.
+    # A usage error exits 2 and lists valid models for the provider.
     assert result.exit_code == 2
     assert result.exception is None or isinstance(result.exception, SystemExit)
     out = _panel_text(result.output)
@@ -1716,7 +1705,7 @@ def test_print_mode_surfaces_bad_model_as_clean_error(
     monkeypatch.setattr(cli, "load_provider_settings", lambda *args, **kwargs: settings)
     monkeypatch.setattr(tui_app, "load_provider_settings", lambda *args, **kwargs: settings)
 
-    result = CliRunner().invoke(app, ["--model", "llama", "--provider", "local", "-p", "hello"])
+    result = invoke_cli(app, ["--model", "llama", "--provider", "local", "-p", "hello"])
 
     assert result.exit_code == 2
     assert result.exception is None or isinstance(result.exception, SystemExit)
@@ -1744,7 +1733,7 @@ def test_sessions_command_lists_indexed_sessions(
 
     monkeypatch.setattr(cli, "SessionManager", FakeSessionManager)
 
-    result = CliRunner().invoke(app, ["sessions"])
+    result = invoke_cli(app, ["sessions"])
 
     assert result.exit_code == 0
     assert "session-1" in result.stdout
@@ -1758,7 +1747,7 @@ def test_sessions_command_handles_empty_index(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(cli, "SessionManager", FakeSessionManager)
 
-    result = CliRunner().invoke(app, ["sessions"])
+    result = invoke_cli(app, ["sessions"])
 
     assert result.exit_code == 0
     assert "No sessions found." in result.stdout
@@ -1866,7 +1855,7 @@ def test_export_command_invokes_exporter(
 
     monkeypatch.setattr(cli, "export_session_command", fake_export_session_command)
 
-    result = CliRunner().invoke(app, ["export", "session-1", str(output_path)])
+    result = invoke_cli(app, ["export", "session-1", str(output_path)])
 
     assert result.exit_code == 0
     assert calls == [("session-1", output_path, None)]
@@ -1890,7 +1879,7 @@ def test_export_command_accepts_format_option(
 
     monkeypatch.setattr(cli, "export_session_command", fake_export_session_command)
 
-    result = CliRunner().invoke(app, ["export", "session-1", "--format", "jsonl"])
+    result = invoke_cli(app, ["export", "session-1", "--format", "jsonl"])
 
     assert result.exit_code == 0
     assert calls == [("session-1", None, "jsonl")]
@@ -1902,7 +1891,7 @@ def test_providers_command_lists_default_provider(
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
 
-    result = CliRunner().invoke(app, ["providers"])
+    result = invoke_cli(app, ["providers"])
 
     assert result.exit_code == 0
     assert "*\topenai\topenai-compatible\tgpt-5.4" in result.stdout
@@ -1960,7 +1949,7 @@ def test_setup_command_writes_provider_settings(
     isolate_home(monkeypatch, tmp_path)
     monkeypatch.setenv("LOCAL_API_KEY", "test-key")
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         [
             "--provider",
@@ -1999,7 +1988,7 @@ def test_relative_tau_home_reports_actionable_cli_error(
 ) -> None:
     monkeypatch.setenv("TAU_HOME", ".tau-personal")
 
-    result = CliRunner().invoke(app, ["providers"])
+    result = invoke_cli(app, ["providers"])
 
     assert result.exit_code == 2
     assert "Invalid value for TAU_HOME" in result.stderr
@@ -2012,7 +2001,7 @@ def test_unknown_user_tau_home_reports_actionable_cli_error(
 ) -> None:
     monkeypatch.setenv("TAU_HOME", "~tau-review-user-that-does-not-exist-728/.tau")
 
-    result = CliRunner().invoke(app, ["providers"])
+    result = invoke_cli(app, ["providers"])
 
     assert result.exit_code == 2
     assert "Invalid value for TAU_HOME" in result.stderr
@@ -2027,7 +2016,7 @@ def test_setup_command_writes_only_to_configured_tau_home(
     monkeypatch.setenv("TAU_HOME", str(tau_home))
     monkeypatch.setenv("LOCAL_API_KEY", "test-key")
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         [
             "--provider",
@@ -2056,7 +2045,7 @@ def test_setup_command_warns_when_api_key_env_is_missing(
     isolate_home(monkeypatch, tmp_path)
     monkeypatch.delenv("MISSING_API_KEY", raising=False)
 
-    result = CliRunner().invoke(
+    result = invoke_cli(
         app,
         [
             "--provider",
@@ -2108,7 +2097,7 @@ def test_thinking_flag_forwards_to_tui_runner(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, ["--thinking", "high", "--new-session"])
+    result = invoke_cli(app, ["--thinking", "high", "--new-session"])
 
     assert result.exit_code == 0
     assert calls == ["high"]
@@ -2124,7 +2113,7 @@ def test_thinking_flag_forwards_to_print_mode_runner(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_run_openai_print_mode)
 
-    result = CliRunner().invoke(app, ["--print", "-t", "low", "hello"])
+    result = invoke_cli(app, ["--print", "-t", "low", "hello"])
 
     assert result.exit_code == 0
     assert calls == ["low"]
@@ -2138,7 +2127,7 @@ def test_thinking_flag_forwards_to_rpc_mode(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(cli, "run_openai_rpc_mode", fake_run_openai_rpc_mode)
 
-    result = CliRunner().invoke(app, ["--mode", "rpc", "--thinking", "xhigh"])
+    result = invoke_cli(app, ["--mode", "rpc", "--thinking", "xhigh"])
 
     assert result.exit_code == 0
     assert calls == ["xhigh"]
@@ -2151,7 +2140,7 @@ def test_thinking_flag_rejects_invalid_level(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, ["--thinking", "maximum", "--new-session"])
+    result = invoke_cli(app, ["--thinking", "maximum", "--new-session"])
 
     assert result.exit_code == 2
     assert "Unknown thinking mode: maximum" in _panel_text(result.output)
@@ -2168,7 +2157,7 @@ def test_thinking_flag_accepts_case_insensitive_values(
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, ["-t", "HIGH", "--new-session"])
+    result = invoke_cli(app, ["-t", "HIGH", "--new-session"])
 
     assert result.exit_code == 0
     assert calls == ["high"]
@@ -2183,14 +2172,14 @@ def test_thinking_flag_absent_forwards_none(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "run_openai_tui", fake_run_openai_tui)
 
-    result = CliRunner().invoke(app, ["--new-session"])
+    result = invoke_cli(app, ["--new-session"])
 
     assert result.exit_code == 0
     assert calls == [None]
 
 
 def test_help_lists_thinking_option() -> None:
-    result = CliRunner().invoke(app, ["--help"], env={"COLUMNS": "160"})
+    result = invoke_cli(app, ["--help"], env={"COLUMNS": "160"})
 
     output = re.sub(r"\s+", "", _strip_ansi(result.output))
     assert result.exit_code == 0

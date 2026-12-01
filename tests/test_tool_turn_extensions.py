@@ -18,11 +18,6 @@ INSTALLED_EXAMPLE = ROOT / "src/tau_coding/data/examples/extensions/structured_o
 RESULT = {"headline": "Complete", "summary": "All checks passed.", "actionItems": ["Ship it"]}
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 def _config(tmp_path: Path, provider: FakeProvider, *extra_paths: Path) -> CodingSessionConfig:
     cwd = tmp_path / "project"
     cwd.mkdir(exist_ok=True)
@@ -45,7 +40,9 @@ def test_structured_output_example_matches_installed_copy() -> None:
     assert EXAMPLE.read_text() == INSTALLED_EXAMPLE.read_text()
 
 
-async def test_submitted_result_ends_session_run_and_survives_resume(tmp_path: Path) -> None:
+async def test_submitted_result_ends_session_run_and_survives_resume(
+    task_group, tmp_path: Path
+) -> None:
     call = ToolCall(id="submit-1", name="structured_output", arguments=RESULT)
     provider = FakeProvider(
         [[assistant_done(AssistantMessage(content=[call], stop_reason="toolUse"))]]
@@ -58,7 +55,7 @@ async def test_submitted_result_ends_session_run_and_survives_resume(tmp_path: P
         "ToolResultHookResult(content='Submission accepted'))\n"
     )
     config = _config(tmp_path, provider, hook)
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     try:
         events = [event async for event in session.prompt("Submit the final result")]
         assert len(provider.calls) == 1
@@ -76,7 +73,7 @@ async def test_submitted_result_ends_session_run_and_survives_resume(tmp_path: P
     finally:
         await session.aclose()
 
-    restored = await CodingSession.load(config)
+    restored = await CodingSession.load(config, task_group=task_group)
     try:
         assert restored.messages[-1] == submitted
         assert len(provider.calls) == 1
@@ -93,7 +90,7 @@ async def test_submitted_result_ends_session_run_and_survives_resume(tmp_path: P
         {"headline": "Title", "summary": "Summary", "actionItems": [42]},
     ],
 )
-async def test_invalid_submission_does_not_terminate(tmp_path: Path, arguments) -> None:  # noqa: ANN001
+async def test_invalid_submission_does_not_terminate(task_group, tmp_path: Path, arguments) -> None:  # noqa: ANN001
     call = ToolCall(id="invalid-1", name="structured_output", arguments=arguments)
     provider = FakeProvider(
         [
@@ -101,7 +98,7 @@ async def test_invalid_submission_does_not_terminate(tmp_path: Path, arguments) 
             [assistant_done(AssistantMessage(content="I will correct the submission."))],
         ]
     )
-    session = await CodingSession.load(_config(tmp_path, provider))
+    session = await CodingSession.load(_config(tmp_path, provider), task_group=task_group)
     try:
         events = [event async for event in session.prompt("Submit results")]
         execution = next(event for event in events if isinstance(event, ToolExecutionEndEvent))
@@ -112,8 +109,8 @@ async def test_invalid_submission_does_not_terminate(tmp_path: Path, arguments) 
         await session.aclose()
 
 
-async def test_installed_example_loads_through_real_runtime(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_installed_example_loads_through_real_runtime(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     runtime.load(
         TauResourcePaths(root=tmp_path / "home", agents_root=tmp_path / "agents"),
         extra_paths=(INSTALLED_EXAMPLE,),

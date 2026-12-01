@@ -1,14 +1,15 @@
 """Tests for extension discovery, loading, hooks, and session wiring."""
 
-import asyncio
 import sys
 import time
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+import anyio
 import pytest
 
+from conftest import wait_for
 from pi_event_helpers import assistant_done, assistant_start
 from tau_agent import AssistantMessage, ToolCall, UserMessage
 from tau_agent.messages import AgentMessage, assistant_content, message_to_user
@@ -32,6 +33,7 @@ from tau_coding import (
     TauPaths,
     TauResourcePaths,
 )
+from tau_coding._tasks import await_task, start_task, task_done
 from tau_coding.extensions import (
     CustomMessageView,
     DynamicProvider,
@@ -55,11 +57,6 @@ from tau_coding.project_trust import ProjectTrustRequest, ProjectTrustResolution
 from tau_coding.system_prompt import PromptSection
 
 pytestmark = pytest.mark.anyio
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 def _paths(tmp_path: Path) -> TauResourcePaths:
@@ -590,10 +587,13 @@ def test_built_in_declaration_validates_name_setup_and_hidden_flag() -> None:
 
 
 async def test_hidden_built_in_registers_real_runtime_surfaces_despite_no_extensions(
+    task_group,
     tmp_path: Path,
 ) -> None:
     setup_apis: list[ExtensionAPI] = []
-    runtime = ExtensionRuntime(built_in_extensions=(_fake_built_in(setup_apis),))
+    runtime = ExtensionRuntime(
+        built_in_extensions=(_fake_built_in(setup_apis),), task_group=task_group
+    )
 
     runtime.load(_paths(tmp_path), include_resource_dirs=False)
 
@@ -649,6 +649,7 @@ def test_built_ins_load_once_before_user_explicit_and_project_sources(tmp_path: 
 
 
 async def test_built_in_order_preserves_tool_command_and_provider_precedence(
+    task_group,
     tmp_path: Path,
 ) -> None:
     paths = _paths(tmp_path)
@@ -688,7 +689,9 @@ def setup(tau):
     ))
 """,
     )
-    runtime = ExtensionRuntime(built_in_extensions=(_fake_built_in(setup_apis),))
+    runtime = ExtensionRuntime(
+        built_in_extensions=(_fake_built_in(setup_apis),), task_group=task_group
+    )
 
     runtime.load(paths)
 
@@ -735,30 +738,32 @@ def test_built_in_setup_failure_is_isolated_and_rolls_back_every_registration(
 
 
 async def test_retiring_built_in_generation_cancels_provider_work_and_drops_registrations(
+    task_group,
     tmp_path: Path,
 ) -> None:
     setup_apis: list[ExtensionAPI] = []
-    entered = asyncio.Event()
+    entered = anyio.Event()
 
     async def refresh(context: ProviderRefreshContext) -> ProviderModelSnapshot:
         del context
         entered.set()
-        await asyncio.sleep(10)
+        await anyio.sleep(10)
         return ProviderModelSnapshot()
 
     runtime = ExtensionRuntime(
-        built_in_extensions=(_fake_built_in(setup_apis, refresh_models=refresh),)
+        built_in_extensions=(_fake_built_in(setup_apis, refresh_models=refresh),),
+        task_group=task_group,
     )
     runtime.load(_paths(tmp_path), include_resource_dirs=False)
     registry = runtime.provider_registry
-    pending = asyncio.create_task(registry.refresh("fake-built-in-provider"))
+    pending = start_task(task_group, registry.refresh("fake-built-in-provider"))
     await entered.wait()
 
     runtime.retire()
     close_result = await runtime.aclose()
 
     assert close_result.drained is True
-    assert (await pending).status == "cancelled"
+    assert (await await_task(pending)).status == "cancelled"
     assert registry.effective("fake-built-in-provider") is None
     assert runtime.extension_metadata == ()
     assert runtime.extension_tools == ()
@@ -851,6 +856,7 @@ def test_duplicate_tool_registration_first_wins(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("second_fails", [False, True])
 async def test_separately_loaded_same_name_sources_keep_first_tool_and_command(
+    task_group,
     tmp_path: Path,
     second_fails: bool,
 ) -> None:
@@ -887,7 +893,7 @@ def setup(tau):
         "shared",
         body("second", fail=second_fails),
     )
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
 
     runtime.load(paths, extra_paths=(first_path,), include_resource_dirs=False)
     runtime.load(paths, extra_paths=(second_path,), include_resource_dirs=False)
@@ -904,6 +910,7 @@ def setup(tau):
 
 
 async def test_failed_setup_cleans_every_registration_after_entry_symlink_retarget(
+    task_group,
     tmp_path: Path,
 ) -> None:
     paths = _paths(tmp_path)
@@ -965,7 +972,7 @@ def setup(tau):
     )
     target_b.write_text("def setup(tau):\n    pass\n", encoding="utf-8")
     entry.symlink_to(target_a)
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
 
     runtime.load(paths, extra_paths=(entry,), include_resource_dirs=False)
 
@@ -1100,8 +1107,8 @@ def test_unknown_event_subscription_is_a_diagnostic(tmp_path: Path) -> None:
 # -- hook dispatch ---------------------------------------------------------------
 
 
-async def test_tool_call_hook_can_block(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_tool_call_hook_can_block(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "guard")
     api.on(
         "tool_call",
@@ -1120,8 +1127,8 @@ async def test_tool_call_hook_can_block(tmp_path: Path) -> None:
     assert "not allowed" in result.text
 
 
-async def test_tool_call_hook_can_rewrite_arguments(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_tool_call_hook_can_rewrite_arguments(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "rewrite")
     api.on("tool_call", lambda event, context: ToolCallHookResult(arguments={"who": "tau"}))
 
@@ -1140,8 +1147,8 @@ async def test_tool_call_hook_can_rewrite_arguments(tmp_path: Path) -> None:
     assert seen == [{"who": "tau"}]
 
 
-async def test_tool_call_hook_can_clear_arguments(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_tool_call_hook_can_clear_arguments(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "clearer")
     api.on("tool_call", lambda event, context: ToolCallHookResult(arguments={}))
 
@@ -1160,8 +1167,8 @@ async def test_tool_call_hook_can_clear_arguments(tmp_path: Path) -> None:
     assert seen == [{}]
 
 
-async def test_wrapped_tool_forwards_on_update(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_wrapped_tool_forwards_on_update(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     _register_inline_extension(runtime, "progress")
 
     received: list[tuple[str, object]] = []
@@ -1188,10 +1195,12 @@ async def test_wrapped_tool_forwards_on_update(tmp_path: Path) -> None:
     assert received == [("halfway", {"pct": 50})]
 
 
-async def test_wrapped_tool_drops_on_update_for_inner_without_seam(tmp_path: Path) -> None:
+async def test_wrapped_tool_drops_on_update_for_inner_without_seam(
+    task_group, tmp_path: Path
+) -> None:
     # The wrapper always declares on_update, but the inner executor's own
     # inspect-gate must drop it so a classic (arguments, signal) tool still runs.
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     _register_inline_extension(runtime, "plain")
 
     async def executor(
@@ -1212,8 +1221,8 @@ async def test_wrapped_tool_drops_on_update_for_inner_without_seam(tmp_path: Pat
     assert result.text == "ran"
 
 
-async def test_raising_tool_call_hook_blocks_fail_safe(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_raising_tool_call_hook_blocks_fail_safe(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "raiser")
 
     def bad_hook(event: object, context: object) -> None:
@@ -1228,8 +1237,8 @@ async def test_raising_tool_call_hook_blocks_fail_safe(tmp_path: Path) -> None:
     assert "hook failed" in result.text
 
 
-async def test_tool_result_hook_transforms_result(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_tool_result_hook_transforms_result(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "transform")
     api.on("tool_result", lambda event, context: ToolResultHookResult(content="redacted"))
 
@@ -1239,8 +1248,8 @@ async def test_tool_result_hook_transforms_result(tmp_path: Path) -> None:
     assert result.text == "redacted"
 
 
-async def test_raising_tool_result_hook_keeps_result(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_raising_tool_result_hook_keeps_result(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "raiser")
 
     def bad_hook(event: object, context: object) -> None:
@@ -1255,8 +1264,8 @@ async def test_raising_tool_result_hook_keeps_result(tmp_path: Path) -> None:
     assert any("tool_result" in diag.message for diag in runtime.diagnostics)
 
 
-async def test_input_hooks_chain_transforms(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_input_hooks_chain_transforms(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "chain")
     api.on(
         "input",
@@ -1273,8 +1282,8 @@ async def test_input_hooks_chain_transforms(tmp_path: Path) -> None:
     assert outcome.text == "base one two"
 
 
-async def test_input_hook_handled_short_circuits(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_input_hook_handled_short_circuits(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "handler")
     api.on("input", lambda event, context: InputHookResult(action="handled", message="done"))
     api.on("input", lambda event, context: InputHookResult(action="transform", text="never"))
@@ -1297,8 +1306,8 @@ def test_input_event_defaults_backward_compatible() -> None:
     assert event != InputEvent(text="hello", source="extension")
 
 
-async def test_input_hook_defaults_to_interactive_idle(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_input_hook_defaults_to_interactive_idle(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "capture")
     seen: list[InputEvent] = []
 
@@ -1314,8 +1323,10 @@ async def test_input_hook_defaults_to_interactive_idle(tmp_path: Path) -> None:
     assert seen[0].streaming_behavior is None
 
 
-async def test_input_hook_receives_source_and_streaming_behavior(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_input_hook_receives_source_and_streaming_behavior(
+    task_group, tmp_path: Path
+) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "capture")
     seen: list[InputEvent] = []
     api.on("input", lambda event, context: seen.append(event))  # type: ignore[attr-defined]
@@ -1327,8 +1338,8 @@ async def test_input_hook_receives_source_and_streaming_behavior(tmp_path: Path)
     assert seen[0].streaming_behavior == "steer"
 
 
-async def test_agent_event_fan_out_and_wildcard(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_agent_event_fan_out_and_wildcard(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "observer")
     specific: list[object] = []
     wildcard: list[object] = []
@@ -1351,14 +1362,16 @@ async def test_agent_event_fan_out_and_wildcard(tmp_path: Path) -> None:
     assert len(wildcard) == 2
 
 
-async def test_extension_turn_events_include_pi_session_metadata(tmp_path: Path) -> None:
+async def test_extension_turn_events_include_pi_session_metadata(
+    task_group, tmp_path: Path
+) -> None:
     from tau_agent.events import AgentStartEvent
     from tau_agent.events import TurnEndEvent as AgentTurnEndEvent
     from tau_agent.events import TurnStartEvent as AgentTurnStartEvent
     from tau_agent.messages import UserMessage
     from tau_coding.extensions import TurnEndEvent, TurnStartEvent
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "turn_observer")
     specific: list[object] = []
     wildcard: list[object] = []
@@ -1391,14 +1404,14 @@ async def test_extension_turn_events_include_pi_session_metadata(tmp_path: Path)
     assert wildcard[-3:] == specific
 
 
-async def test_extension_turn_index_resets_for_each_agent_run(tmp_path: Path) -> None:
+async def test_extension_turn_index_resets_for_each_agent_run(task_group, tmp_path: Path) -> None:
     from tau_agent.events import AgentStartEvent
     from tau_agent.events import TurnEndEvent as AgentTurnEndEvent
     from tau_agent.events import TurnStartEvent as AgentTurnStartEvent
     from tau_agent.messages import UserMessage
     from tau_coding.extensions import TurnStartEvent
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "turn_observer")
     seen: list[TurnStartEvent] = []
     api.on("turn_start", lambda event, context: seen.append(event))
@@ -1418,14 +1431,14 @@ async def test_extension_turn_index_resets_for_each_agent_run(tmp_path: Path) ->
     assert [event.turn_index for event in seen] == [0, 0]
 
 
-async def test_message_end_event_surfaces_provider_usage(tmp_path: Path) -> None:
+async def test_message_end_event_surfaces_provider_usage(task_group, tmp_path: Path) -> None:
     from typing import cast
 
     from tau_agent import Usage
     from tau_agent.events import MessageEndEvent
     from tau_coding.extensions.api import ExtensionAPI
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "usage_observer"))
     seen: list[object] = []
     api.on("message_end", lambda event, context: seen.append(event))
@@ -1456,8 +1469,8 @@ async def test_message_end_event_surfaces_provider_usage(tmp_path: Path) -> None
     assert observed.total_tokens == 35
 
 
-async def test_raising_event_handler_is_recorded(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_raising_event_handler_is_recorded(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "raiser")
 
     def handler(event: object, context: object) -> None:
@@ -1531,8 +1544,8 @@ def test_send_user_message_idle_without_callback_queues(tmp_path: Path) -> None:
     assert session.followed_up == ["wait for next run"]
 
 
-async def test_append_entry_routes_to_session(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_append_entry_routes_to_session(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "persister")
     session = RecordingSession(tmp_path)
     runtime.bind(session)
@@ -1542,8 +1555,8 @@ async def test_append_entry_routes_to_session(tmp_path: Path) -> None:
     assert session.custom_entries == [("persister:record", {"value": 1})]
 
 
-async def test_set_label_routes_to_session(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime()
+async def test_set_label_routes_to_session(task_group, tmp_path: Path) -> None:
+    runtime = ExtensionRuntime(task_group=task_group)
     api = _register_inline_extension(runtime, "bookmarker")
     session = RecordingSession(tmp_path)
     runtime.bind(session)
@@ -1754,13 +1767,13 @@ class RecordingUiBridge:
         return self._input_result
 
 
-async def test_context_ui_round_trips_dialogs(tmp_path: Path) -> None:
+async def test_context_ui_round_trips_dialogs(task_group, tmp_path: Path) -> None:
     from typing import cast
 
     from tau_coding.extensions.api import ExtensionAPI
 
     ui = RecordingUiBridge(select_result="b", confirm_result=True, input_result="typed")
-    runtime = ExtensionRuntime(ui=ui)
+    runtime = ExtensionRuntime(ui=ui, task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "dialogs"))
 
     context = api.context
@@ -1778,13 +1791,13 @@ async def test_context_ui_round_trips_dialogs(tmp_path: Path) -> None:
     assert ui.notifications == [("done", "warning")]
 
 
-async def test_context_ui_cancel_returns_pi_defaults(tmp_path: Path) -> None:
+async def test_context_ui_cancel_returns_pi_defaults(task_group, tmp_path: Path) -> None:
     from typing import cast
 
     from tau_coding.extensions.api import ExtensionAPI
 
     ui = RecordingUiBridge()  # select None, confirm False, input None
-    runtime = ExtensionRuntime(ui=ui)
+    runtime = ExtensionRuntime(ui=ui, task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "cancel"))
 
     assert await api.context.ui.select("t", ["x"]) is None
@@ -1819,7 +1832,7 @@ async def test_headless_ui_bridges_component_seam_are_noops(tmp_path: Path) -> N
         handle.close()  # idempotent no-op
         # A dead handle never opens a view: wait() resolves to None at once
         # (never hangs) even though close was called.
-        assert await asyncio.wait_for(handle.wait(), timeout=1.0) is None
+        assert await wait_for(handle.wait(), timeout=1.0) is None
         unsubscribe = bridge.register_key_interceptor(lambda event, text: False)
         unsubscribe()  # must not raise
         assert bridge.supports_sidebar is False
@@ -1827,13 +1840,13 @@ async def test_headless_ui_bridges_component_seam_are_noops(tmp_path: Path) -> N
         bridge.remove_sidebar_section("ext", "status")
 
 
-async def test_context_ui_components_pass_through(tmp_path: Path) -> None:
+async def test_context_ui_components_pass_through(task_group, tmp_path: Path) -> None:
     from typing import cast
 
     from tau_coding.extensions.api import ExtensionAPI
 
     ui = RecordingUiBridge()
-    runtime = ExtensionRuntime(ui=ui)
+    runtime = ExtensionRuntime(ui=ui, task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "components"))
 
     components = api.context.ui.components
@@ -1848,13 +1861,13 @@ async def test_context_ui_components_pass_through(tmp_path: Path) -> None:
     assert ui.interceptors == []
 
 
-async def test_context_ui_sidebar_is_owned_and_passes_through(tmp_path: Path) -> None:
+async def test_context_ui_sidebar_is_owned_and_passes_through(task_group, tmp_path: Path) -> None:
     from typing import cast
 
     from tau_coding.extensions.api import ExtensionAPI
 
     ui = RecordingUiBridge()
-    runtime = ExtensionRuntime(ui=ui)
+    runtime = ExtensionRuntime(ui=ui, task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "sidebar-owner"))
 
     sidebar = api.context.ui.sidebar
@@ -1872,13 +1885,13 @@ async def test_context_ui_sidebar_is_owned_and_passes_through(tmp_path: Path) ->
     ]
 
 
-async def test_context_ui_sidebar_validates_keys_and_titles(tmp_path: Path) -> None:
+async def test_context_ui_sidebar_validates_keys_and_titles(task_group, tmp_path: Path) -> None:
     from typing import cast
 
     from tau_coding.extensions import ExtensionError
     from tau_coding.extensions.api import ExtensionAPI
 
-    runtime = ExtensionRuntime(ui=RecordingUiBridge())
+    runtime = ExtensionRuntime(ui=RecordingUiBridge(), task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "sidebar"))
 
     with pytest.raises(ExtensionError, match="key must not be empty"):
@@ -1887,13 +1900,13 @@ async def test_context_ui_sidebar_validates_keys_and_titles(tmp_path: Path) -> N
         api.context.ui.sidebar.set_section("status", title=" ", content=["ready"])
 
 
-async def test_context_ui_sidebar_degrades_on_older_host_bridge(tmp_path: Path) -> None:
+async def test_context_ui_sidebar_degrades_on_older_host_bridge(task_group, tmp_path: Path) -> None:
     from typing import cast
 
     from tau_coding.extensions import UiBridge
     from tau_coding.extensions.api import ExtensionAPI
 
-    runtime = ExtensionRuntime(ui=cast(UiBridge, object()))
+    runtime = ExtensionRuntime(ui=cast(UiBridge, object()), task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "legacy-host"))
 
     sidebar = api.context.ui.sidebar
@@ -1902,24 +1915,26 @@ async def test_context_ui_sidebar_degrades_on_older_host_bridge(tmp_path: Path) 
     sidebar.remove_section("status")
 
 
-async def test_context_ui_components_headless_reports_unsupported(tmp_path: Path) -> None:
+async def test_context_ui_components_headless_reports_unsupported(
+    task_group, tmp_path: Path
+) -> None:
     from typing import cast
 
     from tau_coding.extensions.api import ExtensionAPI
 
-    runtime = ExtensionRuntime()  # defaults to NullUiBridge
+    runtime = ExtensionRuntime(task_group=task_group)  # defaults to NullUiBridge
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "headless-components"))
 
     assert api.context.ui.components.supports_components is False
     assert api.context.ui.sidebar.supported is False
 
 
-async def test_default_runtime_ui_is_headless(tmp_path: Path) -> None:
+async def test_default_runtime_ui_is_headless(task_group, tmp_path: Path) -> None:
     from typing import cast
 
     from tau_coding.extensions.api import ExtensionAPI
 
-    runtime = ExtensionRuntime()  # defaults to NullUiBridge
+    runtime = ExtensionRuntime(task_group=task_group)  # defaults to NullUiBridge
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "headless"))
 
     assert api.context.ui.has_ui is False
@@ -1928,14 +1943,14 @@ async def test_default_runtime_ui_is_headless(tmp_path: Path) -> None:
     assert await api.context.ui.input("t") is None
 
 
-async def test_sync_command_spawns_task_that_awaits_dialog(tmp_path: Path) -> None:
+async def test_sync_command_spawns_task_that_awaits_dialog(task_group, tmp_path: Path) -> None:
     """A sync /command drives an async dialog by spawning a loop task.
 
     Mirrors the adopted v1 pattern: command handlers stay sync, so a handler
     that needs a dialog schedules a coroutine on the running loop (available
     because handle_command runs on the event-loop thread) and returns at once.
     """
-    import asyncio
+    import anyio
 
     ui = RecordingUiBridge(select_result="deploy")
     paths = _paths(tmp_path)
@@ -1943,21 +1958,20 @@ async def test_sync_command_spawns_task_that_awaits_dialog(tmp_path: Path) -> No
         _user_extensions_dir(paths),
         "menu_cmd",
         (
-            "import asyncio\n\n\n"
             "def _handler(args, context):\n"
             "    async def _menu():\n"
             "        ui = context.api.context.ui\n"
             "        choice = await ui.select('Action', ['deploy', 'cancel'])\n"
             "        if choice is not None:\n"
             "            context.api.send_user_message(f'run {choice}')\n"
-            "    asyncio.get_running_loop().create_task(_menu())\n"
+            "    context.api.start_task(_menu())\n"
             "    return 'opening menu...'\n\n\n"
             "def setup(tau):\n"
             "    tau.register_command('menu', _handler)\n"
         ),
     )
 
-    runtime = ExtensionRuntime(ui=ui)
+    runtime = ExtensionRuntime(ui=ui, task_group=task_group)
     runtime.load(paths)
     session = RecordingSession(tmp_path, running=True)
     runtime.bind(session)  # type: ignore[arg-type]
@@ -1972,7 +1986,7 @@ async def test_sync_command_spawns_task_that_awaits_dialog(tmp_path: Path) -> No
 
     # Let the spawned dialog task run to completion.
     for _ in range(4):
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
 
     assert ui.calls == [("select", ("Action", ("deploy", "cancel")), {"timeout": None})]
     assert session.followed_up == ["run deploy"]
@@ -2062,6 +2076,7 @@ def _session_config(
 
 
 async def test_session_loads_built_in_without_extension_discovery_or_project_trust_prompt(
+    task_group,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2096,7 +2111,7 @@ async def test_session_loads_built_in_without_extension_discovery_or_project_tru
         trust_prompt=prompt,
     )
 
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     assert prompt_calls == 0
     assert session.project_trust_resolution is not None
@@ -2110,6 +2125,7 @@ async def test_session_loads_built_in_without_extension_discovery_or_project_tru
 
 @pytest.mark.parametrize("operation", ["reload", "new", "resume"])
 async def test_session_lifecycle_recreates_built_in_in_a_fresh_generation(
+    task_group,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
@@ -2137,7 +2153,7 @@ async def test_session_lifecycle_recreates_built_in_in_a_fresh_generation(
         session_manager=manager,
         session_id=initial.id,
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     old_runtime = session.extension_runtime
     old_generation = old_runtime.provider_registry.generation_id
     old_api = setup_apis[0]
@@ -2159,9 +2175,10 @@ async def test_session_lifecycle_recreates_built_in_in_a_fresh_generation(
     await session.aclose()
 
 
-async def test_session_exposes_extension_paths_at_moved_home(tmp_path: Path) -> None:
+async def test_session_exposes_extension_paths_at_moved_home(task_group, tmp_path: Path) -> None:
     await CodingSession.load(
-        _session_config(tmp_path, FakeProvider([]), extension_body=API_CAPTURING_EXTENSION)
+        _session_config(tmp_path, FakeProvider([]), extension_body=API_CAPTURING_EXTENSION),
+        task_group=task_group,
     )
     module = _loaded_extension_module("integration")
     api = cast(ExtensionAPI, module.APIS[-1])  # type: ignore[attr-defined]
@@ -2169,7 +2186,7 @@ async def test_session_exposes_extension_paths_at_moved_home(tmp_path: Path) -> 
     assert api.context.paths.home == tmp_path / "home-tau"
 
 
-async def test_session_exposes_extension_tools_and_commands(tmp_path: Path) -> None:
+async def test_session_exposes_extension_tools_and_commands(task_group, tmp_path: Path) -> None:
     body = HELLO_TOOL_EXTENSION + (
         "\n\ndef _cmd(args, context):\n"
         "    return 'extension says hi'\n\n\n"
@@ -2179,7 +2196,7 @@ async def test_session_exposes_extension_tools_and_commands(tmp_path: Path) -> N
         "    tau.register_command('hi', _cmd, description='Say hi.')\n"
     )
     session = await CodingSession.load(
-        _session_config(tmp_path, FakeProvider([]), extension_body=body)
+        _session_config(tmp_path, FakeProvider([]), extension_body=body), task_group=task_group
     )
 
     tool_names = [tool.name for tool in session.tools]
@@ -2193,16 +2210,16 @@ async def test_session_exposes_extension_tools_and_commands(tmp_path: Path) -> N
     assert "hello" in session.system_prompt
 
 
-async def test_extension_guideline_reaches_system_prompt(tmp_path: Path) -> None:
+async def test_extension_guideline_reaches_system_prompt(task_group, tmp_path: Path) -> None:
     body = "def setup(tau):\n    tau.add_prompt_guideline('Never commit directly to main')\n"
     session = await CodingSession.load(
-        _session_config(tmp_path, FakeProvider([]), extension_body=body)
+        _session_config(tmp_path, FakeProvider([]), extension_body=body), task_group=task_group
     )
 
     assert "Never commit directly to main" in session.system_prompt
 
 
-async def test_session_metadata_changes_reach_extensions(tmp_path: Path) -> None:
+async def test_session_metadata_changes_reach_extensions(task_group, tmp_path: Path) -> None:
     config = _session_config(tmp_path, FakeProvider([]))
     manager = SessionManager(
         TauPaths(home=tmp_path / "manager-tau", agents_home=tmp_path / "manager-agents")
@@ -2214,7 +2231,8 @@ async def test_session_metadata_changes_reach_extensions(tmp_path: Path) -> None
             storage=JsonlSessionStorage(record.path),
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
     api = cast(ExtensionAPI, _register_inline_extension(session.extension_runtime, "observer"))
     seen: list[tuple[str, str | None, str | None, str, str]] = []
@@ -2249,7 +2267,7 @@ async def test_session_metadata_changes_reach_extensions(tmp_path: Path) -> None
     assert api.context.thinking_level == "high"
 
 
-async def test_auto_session_name_change_reaches_extensions(tmp_path: Path) -> None:
+async def test_auto_session_name_change_reaches_extensions(task_group, tmp_path: Path) -> None:
     provider = FakeProvider(
         [
             [
@@ -2273,7 +2291,8 @@ async def test_auto_session_name_change_reaches_extensions(tmp_path: Path) -> No
             storage=JsonlSessionStorage(record.path),
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
     api = cast(ExtensionAPI, _register_inline_extension(session.extension_runtime, "observer"))
     seen: list[tuple[str | None, str | None]] = []
@@ -2288,6 +2307,7 @@ async def test_auto_session_name_change_reaches_extensions(tmp_path: Path) -> No
 
 
 async def test_extension_prompt_section_reaches_system_prompt_after_user_append(
+    task_group,
     tmp_path: Path,
 ) -> None:
     body = (
@@ -2298,7 +2318,7 @@ async def test_extension_prompt_section_reaches_system_prompt_after_user_append(
     config = _session_config(tmp_path, FakeProvider([]), extension_body=body)
     config = replace(config, append_system_prompt="User append")
 
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     assert (
         "## Review procedure\n\nFirst step.\n\n```bash\nuv run pytest\n```" in session.system_prompt
@@ -2308,9 +2328,9 @@ async def test_extension_prompt_section_reaches_system_prompt_after_user_append(
     )
 
 
-async def test_reload_picks_up_prompt_section_changes(tmp_path: Path) -> None:
+async def test_reload_picks_up_prompt_section_changes(task_group, tmp_path: Path) -> None:
     provider = FakeProvider([])
-    session = await CodingSession.load(_session_config(tmp_path, provider))
+    session = await CodingSession.load(_session_config(tmp_path, provider), task_group=task_group)
     assert "## Late procedure" not in session.system_prompt
 
     paths = _paths(tmp_path)
@@ -2326,9 +2346,9 @@ async def test_reload_picks_up_prompt_section_changes(tmp_path: Path) -> None:
     assert "## Late procedure\n\nRun the checks." in session.system_prompt
 
 
-async def test_reload_picks_up_guideline_changes(tmp_path: Path) -> None:
+async def test_reload_picks_up_guideline_changes(task_group, tmp_path: Path) -> None:
     provider = FakeProvider([])
-    session = await CodingSession.load(_session_config(tmp_path, provider))
+    session = await CodingSession.load(_session_config(tmp_path, provider), task_group=task_group)
     assert "Prefer uv over pip" not in session.system_prompt
 
     paths = _paths(tmp_path)
@@ -2344,14 +2364,14 @@ async def test_reload_picks_up_guideline_changes(tmp_path: Path) -> None:
     assert "Prefer uv over pip" in session.system_prompt
 
 
-async def test_session_start_deferred_until_host_emits(tmp_path: Path) -> None:
+async def test_session_start_deferred_until_host_emits(task_group, tmp_path: Path) -> None:
     body = (
         "EVENTS = []\n\n\n"
         "def setup(tau):\n"
         "    tau.on('session_start', lambda event, context: EVENTS.append(event.reason))\n"
     )
     session = await CodingSession.load(
-        _session_config(tmp_path, FakeProvider([]), extension_body=body)
+        _session_config(tmp_path, FakeProvider([]), extension_body=body), task_group=task_group
     )
     module = _loaded_extension_module("integration")
 
@@ -2370,6 +2390,7 @@ async def test_session_start_deferred_until_host_emits(tmp_path: Path) -> None:
 
 
 async def test_session_start_handler_can_notify_through_attached_bridge(
+    task_group,
     tmp_path: Path,
 ) -> None:
     body = (
@@ -2378,7 +2399,7 @@ async def test_session_start_handler_can_notify_through_attached_bridge(
         "lambda event, context: tau.notify('loaded', 'info'))\n"
     )
     session = await CodingSession.load(
-        _session_config(tmp_path, FakeProvider([]), extension_body=body)
+        _session_config(tmp_path, FakeProvider([]), extension_body=body), task_group=task_group
     )
     ui = RecordingUiBridge()
     session.extension_runtime.set_ui_bridge(ui)
@@ -2389,7 +2410,7 @@ async def test_session_start_handler_can_notify_through_attached_bridge(
     await session.aclose()
 
 
-async def test_input_handled_prevents_agent_run(tmp_path: Path) -> None:
+async def test_input_handled_prevents_agent_run(task_group, tmp_path: Path) -> None:
     body = (
         "from tau_coding.extensions import InputHookResult\n\n\n"
         "def _hook(event, context):\n"
@@ -2400,7 +2421,9 @@ async def test_input_handled_prevents_agent_run(tmp_path: Path) -> None:
         "    tau.on('input', _hook)\n"
     )
     provider = FakeProvider([])
-    session = await CodingSession.load(_session_config(tmp_path, provider, extension_body=body))
+    session = await CodingSession.load(
+        _session_config(tmp_path, provider, extension_body=body), task_group=task_group
+    )
 
     events = [event async for event in session.prompt("intercept this")]
 
@@ -2409,7 +2432,7 @@ async def test_input_handled_prevents_agent_run(tmp_path: Path) -> None:
     assert session.messages == ()
 
 
-async def test_prompt_input_hook_defaults_to_interactive(tmp_path: Path) -> None:
+async def test_prompt_input_hook_defaults_to_interactive(task_group, tmp_path: Path) -> None:
     # The plain session.prompt path (TUI idle submit, print mode) tags the
     # input hook with source="interactive" and no streaming behavior.
     body = (
@@ -2428,7 +2451,9 @@ async def test_prompt_input_hook_defaults_to_interactive(tmp_path: Path) -> None
             ]
         ]
     )
-    session = await CodingSession.load(_session_config(tmp_path, provider, extension_body=body))
+    session = await CodingSession.load(
+        _session_config(tmp_path, provider, extension_body=body), task_group=task_group
+    )
 
     _ = [event async for event in session.prompt("hello")]
 
@@ -2436,7 +2461,7 @@ async def test_prompt_input_hook_defaults_to_interactive(tmp_path: Path) -> None
     assert user_messages[0].content == "hello|src=interactive|sb=None"
 
 
-async def test_prompt_input_hook_source_extension(tmp_path: Path) -> None:
+async def test_prompt_input_hook_source_extension(task_group, tmp_path: Path) -> None:
     # source="extension" flows through prompt() to the input hook, mirroring the
     # TUI extension-initiated idle turn (send_user_message -> turn_requested).
     body = (
@@ -2454,7 +2479,9 @@ async def test_prompt_input_hook_source_extension(tmp_path: Path) -> None:
             ]
         ]
     )
-    session = await CodingSession.load(_session_config(tmp_path, provider, extension_body=body))
+    session = await CodingSession.load(
+        _session_config(tmp_path, provider, extension_body=body), task_group=task_group
+    )
 
     _ = [event async for event in session.prompt("hello", source="extension")]
 
@@ -2463,6 +2490,7 @@ async def test_prompt_input_hook_source_extension(tmp_path: Path) -> None:
 
 
 async def test_agent_events_reach_extension_after_interrupted_tool_repair(
+    task_group,
     tmp_path: Path,
 ) -> None:
     # Regression: load() attached the extension event fan-out to the local
@@ -2494,7 +2522,9 @@ async def test_agent_events_reach_extension_after_interrupted_tool_repair(
             ]
         ]
     )
-    session = await CodingSession.load(_session_config(tmp_path, provider, extension_body=body))
+    session = await CodingSession.load(
+        _session_config(tmp_path, provider, extension_body=body), task_group=task_group
+    )
     module = _loaded_extension_module("integration")
 
     _ = [event async for event in session.prompt("continue")]
@@ -2503,7 +2533,7 @@ async def test_agent_events_reach_extension_after_interrupted_tool_repair(
     assert "agent_end" in module.EVENTS  # type: ignore[attr-defined]
 
 
-async def test_extension_tool_call_block_reaches_model(tmp_path: Path) -> None:
+async def test_extension_tool_call_block_reaches_model(task_group, tmp_path: Path) -> None:
     body = (
         "from tau_coding.extensions import ToolCallHookResult\n\n\n"
         "def _hook(event, context):\n"
@@ -2531,7 +2561,9 @@ async def test_extension_tool_call_block_reaches_model(tmp_path: Path) -> None:
             ],
         ]
     )
-    session = await CodingSession.load(_session_config(tmp_path, provider, extension_body=body))
+    session = await CodingSession.load(
+        _session_config(tmp_path, provider, extension_body=body), task_group=task_group
+    )
 
     [event async for event in session.prompt("run ls")]
 
@@ -2543,7 +2575,7 @@ async def test_extension_tool_call_block_reaches_model(tmp_path: Path) -> None:
     assert "no shell today" in tool_results[0].text
 
 
-async def test_custom_message_metadata_survives_session_reload(tmp_path: Path) -> None:
+async def test_custom_message_metadata_survives_session_reload(task_group, tmp_path: Path) -> None:
     provider = FakeProvider(
         [
             [
@@ -2552,7 +2584,7 @@ async def test_custom_message_metadata_survives_session_reload(tmp_path: Path) -
             ],
         ]
     )
-    session = await CodingSession.load(_session_config(tmp_path, provider))
+    session = await CodingSession.load(_session_config(tmp_path, provider), task_group=task_group)
 
     # A custom message that starts an idle session's turn persists its metadata.
     [
@@ -2577,7 +2609,9 @@ async def test_custom_message_metadata_survives_session_reload(tmp_path: Path) -
 
     await session.aclose()
 
-    reopened = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
+    reopened = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([])), task_group=task_group
+    )
     custom = [
         message
         for message in reopened.messages
@@ -2589,10 +2623,12 @@ async def test_custom_message_metadata_survives_session_reload(tmp_path: Path) -
     assert custom[0].details == {"id": "run-1"}
 
 
-async def test_append_entry_persists_on_active_path(tmp_path: Path) -> None:
+async def test_append_entry_persists_on_active_path(task_group, tmp_path: Path) -> None:
     body = HELLO_TOOL_EXTENSION
     provider = FakeProvider([])
-    session = await CodingSession.load(_session_config(tmp_path, provider, extension_body=body))
+    session = await CodingSession.load(
+        _session_config(tmp_path, provider, extension_body=body), task_group=task_group
+    )
 
     await session.append_custom_entry("test:records", {"value": 7})
 
@@ -2609,13 +2645,13 @@ async def test_append_entry_persists_on_active_path(tmp_path: Path) -> None:
     [("approve", True), ("decline", False)],
 )
 async def test_context_project_trusted_follows_session_trust_override(
-    tmp_path: Path, override: str, expected: bool
+    task_group, tmp_path: Path, override: str, expected: bool
 ) -> None:
     config = replace(
         _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION),
         trust_override=override,
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(session.extension_runtime, "observer"))
 
     assert api.context.project_trusted is expected
@@ -2626,6 +2662,7 @@ async def test_context_project_trusted_follows_session_trust_override(
 
 
 async def test_allowed_tool_names_caps_composed_tools_and_survives_reload(
+    task_group,
     tmp_path: Path,
 ) -> None:
     manager = SessionManager(
@@ -2640,7 +2677,7 @@ async def test_allowed_tool_names_caps_composed_tools_and_survives_reload(
         session_manager=manager,
         session_id=initial.id,
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     # The extension registered ``hello`` on top of the built-ins; the allow-list
     # is applied after that composition so only ``read`` remains.
@@ -2665,9 +2702,12 @@ async def test_allowed_tool_names_caps_composed_tools_and_survives_reload(
     await session.aclose()
 
 
-async def test_allowed_tool_names_none_keeps_every_composed_tool(tmp_path: Path) -> None:
+async def test_allowed_tool_names_none_keeps_every_composed_tool(
+    task_group, tmp_path: Path
+) -> None:
     session = await CodingSession.load(
-        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION)
+        _session_config(tmp_path, FakeProvider([]), extension_body=HELLO_TOOL_EXTENSION),
+        task_group=task_group,
     )
 
     tool_names = [tool.name for tool in session.tools]
@@ -2676,10 +2716,10 @@ async def test_allowed_tool_names_none_keeps_every_composed_tool(tmp_path: Path)
     await session.aclose()
 
 
-async def test_reload_picks_up_new_extension(tmp_path: Path) -> None:
+async def test_reload_picks_up_new_extension(task_group, tmp_path: Path) -> None:
     provider = FakeProvider([])
     config = _session_config(tmp_path, provider)
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     assert "hello" not in [tool.name for tool in session.tools]
 
     paths = _paths(tmp_path)
@@ -2694,6 +2734,7 @@ async def test_reload_picks_up_new_extension(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("operation", ["reload", "replacement", "final_close"])
 async def test_session_lifecycle_awaits_outgoing_provider_cleanup(
+    task_group,
     tmp_path: Path,
     operation: str,
 ) -> None:
@@ -2707,24 +2748,25 @@ async def test_session_lifecycle_awaits_outgoing_provider_cleanup(
     config = _session_config(tmp_path, FakeProvider([]))
     record = manager.create_session(cwd=config.cwd, model="fake")
     config = dataclass_replace(config, session_manager=manager, session_id=record.id)
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     old_runtime = session.extension_runtime
     old_registry = old_runtime.provider_registry
-    entered = asyncio.Event()
-    cleanup_started = asyncio.Event()
-    release_cleanup = asyncio.Event()
+    entered = anyio.Event()
+    cleanup_started = anyio.Event()
+    release_cleanup = anyio.Event()
     cleanup_cancelled = False
 
     async def refresh(context):
         nonlocal cleanup_cancelled
         entered.set()
         try:
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         finally:
             cleanup_started.set()
             try:
-                await release_cleanup.wait()
-            except asyncio.CancelledError:
+                with anyio.fail_after(5, shield=True):
+                    await release_cleanup.wait()
+            except anyio.get_cancelled_exc_class():
                 cleanup_cancelled = True
                 raise
 
@@ -2740,25 +2782,25 @@ async def test_session_lifecycle_awaits_outgoing_provider_cleanup(
             refresh_models=refresh,
         ),
     )
-    pending = asyncio.create_task(old_registry.refresh("local"))
+    pending = start_task(task_group, old_registry.refresh("local"))
     await entered.wait()
 
     if operation == "final_close":
         old_runtime.retire()
-        lifecycle = asyncio.create_task(session.aclose())
+        lifecycle = start_task(task_group, session.aclose())
     elif operation == "replacement":
-        lifecycle = asyncio.create_task(session.new_session())
+        lifecycle = start_task(task_group, session.new_session())
     else:
-        lifecycle = asyncio.create_task(session.reload())
+        lifecycle = start_task(task_group, session.reload())
 
-    await asyncio.wait_for(cleanup_started.wait(), timeout=0.5)
-    await asyncio.sleep(0.15)
+    await wait_for(cleanup_started.wait(), timeout=0.5)
+    await anyio.sleep(0.15)
 
-    assert lifecycle.done() is False
+    assert task_done(lifecycle) is False
     assert cleanup_cancelled is False
     release_cleanup.set()
-    await asyncio.wait_for(lifecycle, timeout=1.0)
-    assert (await pending).status == "cancelled"
+    await wait_for(lifecycle, timeout=1.0)
+    assert (await await_task(pending)).status == "cancelled"
     assert not old_registry._discovery_tasks  # type: ignore[attr-defined]
 
     if operation != "final_close":
@@ -2767,6 +2809,7 @@ async def test_session_lifecycle_awaits_outgoing_provider_cleanup(
 
 @pytest.mark.parametrize("operation", ["reload", "new", "resume"])
 async def test_published_lifecycle_adoption_contains_cancellation_during_outgoing_close(
+    task_group,
     tmp_path: Path,
     operation: str,
 ) -> None:
@@ -2781,24 +2824,25 @@ async def test_published_lifecycle_adoption_contains_cancellation_during_outgoin
     record = manager.create_session(cwd=config.cwd, model="fake")
     resume_record = manager.create_session(cwd=config.cwd, model="fake")
     config = dataclass_replace(config, session_manager=manager, session_id=record.id)
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     old_runtime = session.extension_runtime
     old_registry = old_runtime.provider_registry
-    entered = asyncio.Event()
-    cleanup_started = asyncio.Event()
-    release_cleanup = asyncio.Event()
+    entered = anyio.Event()
+    cleanup_started = anyio.Event()
+    release_cleanup = anyio.Event()
     cleanup_recancelled = False
 
     async def refresh(context):
         nonlocal cleanup_recancelled
         entered.set()
         try:
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         finally:
             cleanup_started.set()
             try:
-                await release_cleanup.wait()
-            except asyncio.CancelledError:
+                with anyio.fail_after(5, shield=True):
+                    await release_cleanup.wait()
+            except anyio.get_cancelled_exc_class():
                 cleanup_recancelled = True
                 raise
 
@@ -2814,30 +2858,30 @@ async def test_published_lifecycle_adoption_contains_cancellation_during_outgoin
             refresh_models=refresh,
         ),
     )
-    pending = asyncio.create_task(old_registry.refresh("local"))
+    pending = start_task(task_group, old_registry.refresh("local"))
     await entered.wait()
 
     if operation == "reload":
-        lifecycle = asyncio.create_task(session.reload())
+        lifecycle = start_task(task_group, session.reload())
     elif operation == "resume":
-        lifecycle = asyncio.create_task(session.resume(resume_record.id))
+        lifecycle = start_task(task_group, session.resume(resume_record.id))
     else:
-        lifecycle = asyncio.create_task(session.new_session())
+        lifecycle = start_task(task_group, session.new_session())
 
-    await asyncio.wait_for(cleanup_started.wait(), timeout=0.5)
+    await wait_for(cleanup_started.wait(), timeout=0.5)
     assert session.extension_runtime is not old_runtime
     assert old_runtime.active is False
 
-    assert lifecycle.cancel() is True
-    await asyncio.sleep(0)
-    assert lifecycle.done() is False
+    lifecycle.cancel()
+    await anyio.sleep(0)
+    assert task_done(lifecycle) is False
     release_cleanup.set()
-    result = await asyncio.wait_for(lifecycle, timeout=1.0)
+    result = await wait_for(lifecycle, timeout=1.0)
 
     assert result is not None
-    assert lifecycle.cancelled() is False
+    assert lifecycle.return_value.exception is None
     assert cleanup_recancelled is False
-    assert (await pending).status == "cancelled"
+    assert (await await_task(pending)).status == "cancelled"
     assert not old_registry._discovery_tasks  # type: ignore[attr-defined]
     if operation == "resume":
         assert session.session_id == resume_record.id
@@ -2845,24 +2889,28 @@ async def test_published_lifecycle_adoption_contains_cancellation_during_outgoin
 
 
 async def test_final_close_finishes_registry_and_each_provider_before_propagating_cancel(
+    task_group,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = await CodingSession.load(_session_config(tmp_path, FakeProvider([])))
+    session = await CodingSession.load(
+        _session_config(tmp_path, FakeProvider([])), task_group=task_group
+    )
     runtime = session.extension_runtime
     registry = runtime.provider_registry
-    entered = asyncio.Event()
-    cleanup_started = asyncio.Event()
-    release_cleanup = asyncio.Event()
+    entered = anyio.Event()
+    cleanup_started = anyio.Event()
+    release_cleanup = anyio.Event()
     runtime_close_calls = 0
 
     async def refresh(context):
         entered.set()
         try:
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         finally:
             cleanup_started.set()
-            await release_cleanup.wait()
+            with anyio.fail_after(5, shield=True):
+                await release_cleanup.wait()
 
     registry.register(
         "test-source",
@@ -2876,7 +2924,7 @@ async def test_final_close_finishes_registry_and_each_provider_before_propagatin
             refresh_models=refresh,
         ),
     )
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
     original_runtime_close = runtime.aclose
@@ -2894,22 +2942,22 @@ async def test_final_close_finishes_registry_and_each_provider_before_propagatin
 
         async def aclose(self) -> None:
             self.close_calls += 1
-            await asyncio.sleep(0)
+            await anyio.sleep(0)
 
     providers = (CountingProvider(), CountingProvider())
     session._owned_providers.extend(providers)  # type: ignore[arg-type]  # noqa: SLF001
 
-    close = asyncio.create_task(session.aclose())
-    await asyncio.wait_for(cleanup_started.wait(), timeout=0.5)
-    assert close.cancel() is True
-    await asyncio.sleep(0)
-    assert close.done() is False
+    close = start_task(task_group, session.aclose())
+    await wait_for(cleanup_started.wait(), timeout=0.5)
+    close.cancel()
+    await anyio.sleep(0)
+    assert task_done(close) is False
 
     release_cleanup.set()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(close, timeout=1.0)
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await wait_for(close, timeout=1.0)
 
-    assert (await pending).status == "cancelled"
+    assert (await await_task(pending)).status == "cancelled"
     assert runtime_close_calls == 1
     assert [provider.close_calls for provider in providers] == [1, 1]
     assert session._owned_providers == []  # noqa: SLF001
@@ -2920,7 +2968,7 @@ async def test_final_close_finishes_registry_and_each_provider_before_propagatin
     assert [provider.close_calls for provider in providers] == [1, 1]
 
 
-async def test_runtime_survives_new_session_swap(tmp_path: Path) -> None:
+async def test_runtime_survives_new_session_swap(task_group, tmp_path: Path) -> None:
     from tau_coding import SessionManager
 
     body = (
@@ -2942,7 +2990,7 @@ async def test_runtime_survives_new_session_swap(tmp_path: Path) -> None:
     config = _session_config(tmp_path, provider, extension_body=body)
     record = manager.create_session(cwd=config.cwd, model="fake")
     config = dataclass_replace(config, session_manager=manager, session_id=record.id)
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     runtime_before = session.extension_runtime
     module_before = _loaded_extension_module("integration")
 
@@ -2954,7 +3002,7 @@ async def test_runtime_survives_new_session_swap(tmp_path: Path) -> None:
     assert ("start", "new") in module_after.EVENTS
 
 
-async def test_session_swap_clears_host_extension_components(tmp_path: Path) -> None:
+async def test_session_swap_clears_host_extension_components(task_group, tmp_path: Path) -> None:
     # A session rebind (resume/new) must tear down extension-owned UI: slot
     # widgets, main views, and key interceptors from the previous session
     # otherwise survive the switch (session_start handlers can re-mount).
@@ -2969,7 +3017,7 @@ async def test_session_swap_clears_host_extension_components(tmp_path: Path) -> 
     config = _session_config(tmp_path, provider)
     record = manager.create_session(cwd=config.cwd, model="fake")
     config = dataclass_replace(config, session_manager=manager, session_id=record.id)
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     ui = RecordingUiBridge()
     session.extension_runtime.set_ui_bridge(ui)
 
@@ -3051,8 +3099,10 @@ def test_reset_for_reload_invalidates_prior_api_actions(tmp_path: Path) -> None:
         api.notify("zombie")
 
 
-async def test_reset_for_reload_invalidates_prior_context_and_ui(tmp_path: Path) -> None:
-    runtime = ExtensionRuntime(ui=RecordingUiBridge())
+async def test_reset_for_reload_invalidates_prior_context_and_ui(
+    task_group, tmp_path: Path
+) -> None:
+    runtime = ExtensionRuntime(ui=RecordingUiBridge(), task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "old"))
     runtime.bind(RecordingSession(tmp_path))
     context = api.context
@@ -3087,11 +3137,13 @@ async def test_reset_for_reload_invalidates_prior_context_and_ui(tmp_path: Path)
 
 
 async def test_reload_invalidates_old_instance_and_new_instance_works(
+    task_group,
     tmp_path: Path,
 ) -> None:
     provider = FakeProvider([])
     session = await CodingSession.load(
-        _session_config(tmp_path, provider, extension_body=API_CAPTURING_EXTENSION)
+        _session_config(tmp_path, provider, extension_body=API_CAPTURING_EXTENSION),
+        task_group=task_group,
     )
     old_module = _loaded_extension_module("integration")
     old_api = cast(ExtensionAPI, old_module.APIS[-1])  # type: ignore[attr-defined]
@@ -3111,7 +3163,9 @@ async def test_reload_invalidates_old_instance_and_new_instance_works(
     new_api.send_user_message("fresh")  # the reloaded instance works normally
 
 
-async def test_failed_resource_reload_does_not_emit_extension_shutdown(tmp_path: Path) -> None:
+async def test_failed_resource_reload_does_not_emit_extension_shutdown(
+    task_group, tmp_path: Path
+) -> None:
     body = (
         "EVENTS = []\n\n"
         "def setup(tau):\n"
@@ -3123,7 +3177,7 @@ async def test_failed_resource_reload_does_not_emit_extension_shutdown(tmp_path:
     prompt_path = paths.root / "SYSTEM.md"
     prompt_path.write_text("Valid base", encoding="utf-8")
     session = await CodingSession.load(
-        _session_config(tmp_path, FakeProvider([]), extension_body=body)
+        _session_config(tmp_path, FakeProvider([]), extension_body=body), task_group=task_group
     )
     module = _loaded_extension_module("integration")
 
@@ -3135,6 +3189,7 @@ async def test_failed_resource_reload_does_not_emit_extension_shutdown(tmp_path:
 
 
 async def test_reload_awaits_shutdown_before_invalidation_and_starts_new_generation(
+    task_group,
     tmp_path: Path,
 ) -> None:
     body = (
@@ -3149,7 +3204,7 @@ async def test_reload_awaits_shutdown_before_invalidation_and_starts_new_generat
         "        tau.context.ui.components.set_slot_widget('status', [event.reason])\n"
     )
     session = await CodingSession.load(
-        _session_config(tmp_path, FakeProvider([]), extension_body=body)
+        _session_config(tmp_path, FakeProvider([]), extension_body=body), task_group=task_group
     )
     ui = RecordingUiBridge()
     session.extension_runtime.set_ui_bridge(ui)
@@ -3171,6 +3226,7 @@ async def test_reload_awaits_shutdown_before_invalidation_and_starts_new_generat
 
 
 async def test_session_replacement_rebuilds_and_invalidates_source_extensions(
+    task_group,
     tmp_path: Path,
 ) -> None:
     from dataclasses import replace as dataclass_replace
@@ -3184,7 +3240,7 @@ async def test_session_replacement_rebuilds_and_invalidates_source_extensions(
     config = _session_config(tmp_path, provider, extension_body=API_CAPTURING_EXTENSION)
     record = manager.create_session(cwd=config.cwd, model="fake")
     config = dataclass_replace(config, session_manager=manager, session_id=record.id)
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     module = _loaded_extension_module("integration")
     api = cast(ExtensionAPI, module.APIS[-1])  # type: ignore[attr-defined]
 
@@ -3198,27 +3254,30 @@ async def test_session_replacement_rebuilds_and_invalidates_source_extensions(
 
 
 async def test_inflight_handler_touching_stale_api_records_diagnostic(
+    task_group,
     tmp_path: Path,
 ) -> None:
-    import asyncio
+    import anyio
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     api = cast(ExtensionAPI, _register_inline_extension(runtime, "background"))
     runtime.bind(RecordingSession(tmp_path))
-    release = asyncio.Event()
+    entered = anyio.Event()
+    release = anyio.Event()
 
     async def handler(event: object, context: object) -> None:
         del context
+        entered.set()
         await release.wait()
         api.send_user_message("zombie")  # generation went stale mid-flight
 
     api.on("input", handler)
 
-    hooks = asyncio.ensure_future(runtime.run_input_hooks("hello"))
-    await asyncio.sleep(0)  # let the handler start and park on the event
+    hooks = start_task(task_group, runtime.run_input_hooks("hello"))
+    await wait_for(entered.wait(), timeout=1)
     runtime.reset_for_reload()
     release.set()
-    outcome = await hooks
+    outcome = await await_task(hooks)
 
     # The ExtensionError is contained by the handler try/except and surfaces
     # as a normal runtime diagnostic instead of crashing dispatch.

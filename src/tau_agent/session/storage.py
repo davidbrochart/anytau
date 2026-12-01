@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import tempfile
 from collections.abc import Iterator, Sequence
@@ -10,6 +9,8 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
+
+import anyio
 
 from tau_agent.session.entries import SessionEntry
 from tau_agent.session.jsonl import (
@@ -214,7 +215,7 @@ class InMemorySessionStorage:
 
     def __init__(self, entries: Sequence[SessionEntry] = ()) -> None:
         self.entries = list(entries)
-        self._lock = asyncio.Lock()
+        self._lock = anyio.Lock()
 
     async def append(self, entry: SessionEntry) -> None:
         async with self._lock:

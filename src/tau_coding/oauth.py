@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import secrets
@@ -10,6 +9,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import dumps, loads
@@ -17,7 +17,9 @@ from os import environ
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
-import httpx
+import anyio
+import httpx2
+from anyio.lowlevel import current_token
 
 from tau_ai.http import create_async_client
 from tau_coding.credentials import OAuthCredential
@@ -106,7 +108,7 @@ class _LocalOAuthServer:
         self,
         server: ThreadingHTTPServer,
         thread: threading.Thread,
-        future: asyncio.Future[str | None],
+        future: anyio.Future[str | None],
     ) -> None:
         self._server = server
         self._thread = thread
@@ -118,8 +120,8 @@ class _LocalOAuthServer:
 
     def cancel_wait(self) -> None:
         """Resolve the pending wait without an authorization code."""
-        if not self._future.done():
-            self._future.set_result(None)
+        if self._future.status is anyio.Future.Status.PENDING:
+            self._future.return_value = None
 
     def close(self) -> None:
         """Stop the local callback server."""
@@ -203,7 +205,7 @@ async def login_openai_codex(
     on_progress: ProgressCallback | None = None,
     open_browser: bool = True,
     originator: str = "tau",
-    client: httpx.AsyncClient | None = None,
+    client: httpx2.AsyncClient | None = None,
 ) -> OAuthCredential:
     """Run OpenAI Codex OAuth and return refreshable credentials."""
     flow = create_openai_codex_authorization_flow(originator=originator)
@@ -257,7 +259,7 @@ async def exchange_openai_codex_authorization_code(
     code: str,
     verifier: str,
     *,
-    client: httpx.AsyncClient | None = None,
+    client: httpx2.AsyncClient | None = None,
 ) -> TokenResponse:
     """Exchange an OpenAI Codex authorization code for OAuth tokens."""
     raw = await _post_openai_codex_token(
@@ -283,7 +285,7 @@ async def exchange_openai_codex_authorization_code(
 async def refresh_openai_codex_token(
     refresh_token: str,
     *,
-    client: httpx.AsyncClient | None = None,
+    client: httpx2.AsyncClient | None = None,
 ) -> OAuthCredential:
     """Refresh OpenAI Codex OAuth credentials."""
     raw = await _post_openai_codex_token(
@@ -348,7 +350,7 @@ def _access_token_payload(access_token: str) -> dict[str, Any] | None:
 async def _post_openai_codex_token(
     data: dict[str, str],
     *,
-    client: httpx.AsyncClient | None,
+    client: httpx2.AsyncClient | None,
     action: str,
 ) -> dict[str, Any]:
     owns_client = client is None
@@ -413,23 +415,7 @@ async def _wait_for_authorization_code(
     server: _LocalOAuthServer | None,
     on_manual_code_input: ManualCodeCallback | None,
 ) -> str | None:
-    tasks: list[asyncio.Task[str | None]] = []
-    if server is not None:
-        tasks.append(asyncio.create_task(server.wait_for_code()))
-    if on_manual_code_input is not None:
-        tasks.append(asyncio.create_task(_await_manual_code(on_manual_code_input)))
-    if not tasks:
-        return None
-
-    try:
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        result = next(iter(done)).result()
-    finally:
-        if server is not None:
-            server.cancel_wait()
-
+    result = await _race_authorization_input(server, on_manual_code_input)
     if result is None:
         return None
     parsed = parse_authorization_input(result)
@@ -437,8 +423,39 @@ async def _wait_for_authorization_code(
     return parsed.code
 
 
-async def _await_manual_code(callback: ManualCodeCallback) -> str | None:
-    return await callback()
+async def _race_authorization_input(
+    server: _LocalOAuthServer | None,
+    manual_input: Callable[[], Awaitable[str | None]] | None,
+) -> str | None:
+    if server is None:
+        return await manual_input() if manual_input is not None else None
+    if manual_input is None:
+        return await server.wait_for_code()
+
+    result: anyio.Future[str | None] = anyio.Future()
+
+    async def receive(source: Callable[[], Awaitable[str | None]]) -> None:
+        try:
+            code = await source()
+        except Exception as exc:
+            if result.status is anyio.Future.Status.PENDING:
+                result.exception = exc
+        else:
+            if result.status is anyio.Future.Status.PENDING:
+                result.return_value = code
+
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(receive, server.wait_for_code)
+            tasks.start_soon(receive, manual_input)
+            await result.wait()
+            tasks.cancel_scope.cancel()
+    finally:
+        server.cancel_wait()
+
+    if (error := result.exception) is not None:
+        raise error
+    return result.return_value
 
 
 def _validate_state(state: str | None, expected_state: str) -> None:
@@ -454,8 +471,12 @@ async def _start_local_oauth_server(
     success_message: str = "OpenAI authentication completed. You can close this window.",
 ) -> _LocalOAuthServer | None:
     host = environ.get("TAU_OAUTH_CALLBACK_HOST", "127.0.0.1")
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future[str | None] = loop.create_future()
+    token = current_token()
+    future: anyio.Future[str | None] = anyio.Future()
+
+    def deliver_code(code: str) -> None:
+        if future.status is anyio.Future.Status.PENDING:
+            future.return_value = code
 
     class CallbackHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
@@ -476,8 +497,8 @@ async def _start_local_oauth_server(
                     200,
                     _oauth_html(success_message),
                 )
-                if not future.done():
-                    loop.call_soon_threadsafe(future.set_result, code)
+                with suppress(anyio.RunFinishedError):
+                    anyio.from_thread.run_sync(deliver_code, code, token=token)
             except Exception:
                 self._finish(500, _oauth_html("Internal error while processing OAuth callback."))
 

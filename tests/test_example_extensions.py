@@ -22,11 +22,6 @@ pytestmark = pytest.mark.anyio
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "extensions"
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 def _runtime_with_examples(tmp_path: Path, *names: str) -> ExtensionRuntime:
     runtime = ExtensionRuntime()
     runtime.load(

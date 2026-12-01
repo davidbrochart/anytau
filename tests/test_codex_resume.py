@@ -72,6 +72,7 @@ class CatalogProvider(FakeProvider):
     ["cache", "discovery", "offline-cache", "offline-missing", "missing", "other-account"],
 )
 async def test_committed_live_codex_selection_becomes_default_on_fresh_tui_startup(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     selection_method: str,
@@ -131,7 +132,8 @@ async def test_committed_live_codex_selection_becomes_default_on_fresh_tui_start
             session_manager=manager,
             system="Test",
             extensions_enabled=False,
-        )
+        ),
+        task_group=task_group,
     )
     try:
         app = tui_app.TauTuiApp(session)
@@ -275,7 +277,7 @@ async def test_headless_startup_discovers_saved_live_codex_default(
 
 @pytest.mark.anyio
 async def test_initial_live_selection_replays_corrected_fallback_metadata(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.delenv("TAU_OFFLINE", raising=False)
     static = OpenAICodexProviderConfig(models=("gpt-5.6-sol",), default_model="gpt-5.6-sol")
@@ -295,7 +297,8 @@ async def test_initial_live_selection_replays_corrected_fallback_metadata(
             system="Test",
             extensions_enabled=False,
             defer_authoritative_writes=True,
-        )
+        ),
+        task_group=task_group,
     )
     try:
         assert session.model == "gpt-6-astra"
@@ -312,7 +315,7 @@ async def test_initial_live_selection_replays_corrected_fallback_metadata(
 @pytest.mark.parametrize("flow", ["startup", "resume"])
 @pytest.mark.parametrize("stale_index", [False, True])
 async def test_codex_resume_restores_astra_through_real_frontend(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flow: str, stale_index: bool
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flow: str, stale_index: bool
 ) -> None:
     monkeypatch.delenv("TAU_OFFLINE", raising=False)
     paths = TauPaths()
@@ -399,7 +402,8 @@ async def test_codex_resume_restores_astra_through_real_frontend(
                 session_manager=manager,
                 system="Test",
                 extensions_enabled=False,
-            )
+            ),
+            task_group=task_group,
         )
         monkeypatch.setattr(
             session_module, "create_model_provider", lambda *a, **k: CatalogProvider()

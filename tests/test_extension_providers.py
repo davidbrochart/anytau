@@ -1,18 +1,20 @@
 """Tests for dynamic extension provider contracts and registry lifecycle."""
 
-import asyncio
 import json
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
-import httpx
+import anyio
+import httpx2
 import pytest
 
+from conftest import collect_results, wait_for
 from tau_agent import UserMessage
 from tau_ai import OpenAICompatibleProvider
 from tau_coding import TauResourcePaths
+from tau_coding._tasks import await_task, start_task, task_done
 from tau_coding.diagnostics import AgentCallDiagnosticContext, AgentCallDiagnosticLogger
 from tau_coding.extensions import (
     DynamicProvider,
@@ -42,11 +44,6 @@ from tau_coding.provider_config import (
 from tau_coding.provider_runtime import create_dynamic_model_provider
 
 pytestmark = pytest.mark.anyio
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 class MemoryCredentials:
@@ -244,7 +241,7 @@ async def test_no_auth_never_reads_secret_sources() -> None:
     assert resolved.omit_authorization_header is True
 
 
-async def test_adversarial_custom_auth_is_absent_from_reprs_and_diagnostics() -> None:
+async def test_adversarial_custom_auth_is_absent_from_reprs_and_diagnostics(task_group) -> None:
     secret = "auth-source-super-secret"
     resolved = ResolvedProviderAuth(
         api_key=secret,
@@ -257,7 +254,7 @@ async def test_adversarial_custom_auth_is_absent_from_reprs_and_diagnostics() ->
         assert context.auth is resolved
         raise RuntimeError(secret)
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     registry = runtime.provider_registry
     registry.register(
         "extension",
@@ -496,7 +493,7 @@ async def test_custom_runtime_factory_receives_resolved_auth_and_model() -> None
     assert "factory-secret" not in repr(observed[0][0])
 
 
-async def test_durable_baseline_is_overridden_and_restored_exactly() -> None:
+async def test_durable_baseline_is_overridden_and_restored_exactly(task_group) -> None:
     durable = OpenAICompatibleProviderConfig(
         name="local",
         base_url="https://durable.example/v1",
@@ -518,7 +515,9 @@ async def test_durable_baseline_is_overridden_and_restored_exactly() -> None:
         max_retries=4,
         max_retry_delay_seconds=3,
     )
-    registry = DynamicProviderRegistry((durable,), generation_id="generation-1")
+    registry = DynamicProviderRegistry(
+        (durable,), generation_id="generation-1", task_group=task_group
+    )
 
     baseline = registry.effective("local")
     assert baseline is not None
@@ -537,8 +536,8 @@ async def test_durable_baseline_is_overridden_and_restored_exactly() -> None:
     assert registry.unregister("local", "unknown") is False
 
 
-async def test_latest_layer_and_same_source_replacement_are_deterministic() -> None:
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+async def test_latest_layer_and_same_source_replacement_are_deterministic(task_group) -> None:
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     first = provider(models=(ProviderModel("first"),), default_model="first")
     second = provider(models=(ProviderModel("second"),), default_model="second")
     replacement = provider(models=(ProviderModel("replacement"),), default_model="replacement")
@@ -578,7 +577,7 @@ async def test_provider_inputs_are_defensively_copied() -> None:
     assert model.compat["nested"] == {"value": "original"}
 
 
-async def test_nested_compat_is_frozen_at_all_registry_exposure_boundaries() -> None:
+async def test_nested_compat_is_frozen_at_all_registry_exposure_boundaries(task_group) -> None:
     cached: list[ProviderModel] = []
 
     async def refresh(context):
@@ -602,7 +601,7 @@ async def test_nested_compat_is_frozen_at_all_registry_exposure_boundaries() -> 
         ),
         refresh_models=refresh,
     )
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", initial)
     effective = registry.effective("local")
     layer = registry.layers("local")[0]
@@ -638,7 +637,7 @@ def _assert_nested_compat_is_frozen(model: ProviderModel, expected: str) -> None
         cast(dict[str, str], item)["value"] = "mutated"
 
 
-async def test_successful_refresh_publishes_one_complete_snapshot() -> None:
+async def test_successful_refresh_publishes_one_complete_snapshot(task_group) -> None:
     observed_cached: list[tuple[ProviderModel, ...]] = []
 
     async def refresh(context):
@@ -649,7 +648,7 @@ async def test_successful_refresh_publishes_one_complete_snapshot() -> None:
         )
 
     initial = provider(refresh_models=refresh)
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", initial)
 
     result = await registry.refresh("local")
@@ -663,9 +662,11 @@ async def test_successful_refresh_publishes_one_complete_snapshot() -> None:
 
 
 @pytest.mark.parametrize("short_first", [False, True])
-async def test_coalesced_refresh_applies_each_waiters_timeout(short_first: bool) -> None:
-    entered = asyncio.Event()
-    release = asyncio.Event()
+async def test_coalesced_refresh_applies_each_waiters_timeout(
+    task_group, short_first: bool
+) -> None:
+    entered = anyio.Event()
+    release = anyio.Event()
     calls = 0
 
     async def refresh(context):
@@ -675,30 +676,32 @@ async def test_coalesced_refresh_applies_each_waiters_timeout(short_first: bool)
         await release.wait()
         return ProviderModelSnapshot((ProviderModel("fresh"),), "fresh")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
     first_timeout = 0.02 if short_first else 1.0
     second_timeout = 1.0 if short_first else 0.02
-    first = asyncio.create_task(registry.refresh("local", timeout_seconds=first_timeout))
+    first = start_task(task_group, registry.refresh("local", timeout_seconds=first_timeout))
     await entered.wait()
-    second = asyncio.create_task(registry.refresh("local", timeout_seconds=second_timeout))
+    second = start_task(task_group, registry.refresh("local", timeout_seconds=second_timeout))
     short = first if short_first else second
     long = second if short_first else first
 
-    short_result = await asyncio.wait_for(short, timeout=0.5)
+    short_result = await wait_for(short, timeout=0.5)
 
     assert short_result.status == "timed_out"
-    assert long.done() is False
+    assert not task_done(long)
     assert calls == 1
     release.set()
-    long_result = await asyncio.wait_for(long, timeout=0.5)
+    long_result = await wait_for(long, timeout=0.5)
     assert long_result.status == "published"
 
 
 @pytest.mark.parametrize("network_first", [False, True])
-async def test_incompatible_network_policies_never_coalesce(network_first: bool) -> None:
-    entered = {False: asyncio.Event(), True: asyncio.Event()}
-    release = {False: asyncio.Event(), True: asyncio.Event()}
+async def test_incompatible_network_policies_never_coalesce(
+    task_group, network_first: bool
+) -> None:
+    entered = {False: anyio.Event(), True: anyio.Event()}
+    release = {False: anyio.Event(), True: anyio.Event()}
     observed: list[bool] = []
 
     async def refresh(context):
@@ -709,27 +712,27 @@ async def test_incompatible_network_policies_never_coalesce(network_first: bool)
         model = "network" if policy else "cached"
         return ProviderModelSnapshot((ProviderModel(model),), model)
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
-    first = asyncio.create_task(
-        registry.refresh("local", allow_network=network_first, timeout_seconds=1.0)
+    first = start_task(
+        task_group, registry.refresh("local", allow_network=network_first, timeout_seconds=1.0)
     )
     await entered[network_first].wait()
-    second = asyncio.create_task(
-        registry.refresh("local", allow_network=not network_first, timeout_seconds=1.0)
+    second = start_task(
+        task_group, registry.refresh("local", allow_network=not network_first, timeout_seconds=1.0)
     )
     await entered[not network_first].wait()
 
     assert observed == [network_first, not network_first]
     release[network_first].set()
     release[not network_first].set()
-    results = await asyncio.gather(first, second)
+    results = await collect_results(first, second)
     assert {result.status for result in results} <= {"published", "stale"}
 
 
-async def test_concurrent_refresh_callers_share_one_task() -> None:
-    entered = asyncio.Event()
-    release = asyncio.Event()
+async def test_concurrent_refresh_callers_share_one_task(task_group) -> None:
+    entered = anyio.Event()
+    release = anyio.Event()
     calls = 0
 
     async def refresh(context):
@@ -739,21 +742,23 @@ async def test_concurrent_refresh_callers_share_one_task() -> None:
         await release.wait()
         return ProviderModelSnapshot((ProviderModel("fresh"),), "fresh")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
-    first = asyncio.create_task(registry.refresh("local"))
-    second = asyncio.create_task(registry.refresh("local"))
+    first = start_task(task_group, registry.refresh("local"))
+    second = start_task(task_group, registry.refresh("local"))
     await entered.wait()
     release.set()
 
-    first_result, second_result = await asyncio.gather(first, second)
+    first_result, second_result = await collect_results(first, second)
     assert calls == 1
     assert first_result == second_result
     assert first_result.status == "published"
 
 
 @pytest.mark.parametrize("mode", ["malformed", "error", "timeout"])
-async def test_failed_refresh_retains_snapshot_and_records_bounded_safe_diagnostic(mode) -> None:
+async def test_failed_refresh_retains_snapshot_and_records_bounded_safe_diagnostic(
+    task_group, mode
+) -> None:
     secret = "refresh-super-secret"
 
     async def refresh(context):
@@ -761,11 +766,11 @@ async def test_failed_refresh_retains_snapshot_and_records_bounded_safe_diagnost
             return ProviderModelSnapshot((ProviderModel("duplicate"), ProviderModel("duplicate")))
         if mode == "error":
             raise RuntimeError(secret)
-        await asyncio.sleep(10)
+        await anyio.sleep(10)
         raise AssertionError("unreachable")
 
     initial = provider(refresh_models=refresh)
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", initial)
 
     result = await registry.refresh("local", timeout_seconds=0.01)
@@ -782,11 +787,11 @@ async def test_failed_refresh_retains_snapshot_and_records_bounded_safe_diagnost
     assert len(registry.diagnostics) == 1
 
 
-async def test_refresh_diagnostics_have_a_deterministic_global_bound() -> None:
+async def test_refresh_diagnostics_have_a_deterministic_global_bound(task_group) -> None:
     async def refresh(context):
         raise RuntimeError("safe categorical diagnostic only")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     first_token = None
     for index in range(MAX_PROVIDER_REFRESH_DIAGNOSTICS + 1):
         token = registry.register(f"source-{index}", provider(refresh_models=refresh))
@@ -799,64 +804,64 @@ async def test_refresh_diagnostics_have_a_deterministic_global_bound() -> None:
     assert all(diagnostic.token != first_token for diagnostic in registry.diagnostics)
 
 
-async def test_cancelling_one_waiter_does_not_cancel_shared_refresh() -> None:
-    entered = asyncio.Event()
-    release = asyncio.Event()
+async def test_cancelling_one_waiter_does_not_cancel_shared_refresh(task_group) -> None:
+    entered = anyio.Event()
+    release = anyio.Event()
 
     async def refresh(context):
         entered.set()
         await release.wait()
         return ProviderModelSnapshot((ProviderModel("fresh"),), "fresh")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
-    cancelled_waiter = asyncio.create_task(registry.refresh("local"))
-    surviving_waiter = asyncio.create_task(registry.refresh("local"))
+    cancelled_waiter = start_task(task_group, registry.refresh("local"))
+    surviving_waiter = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
     cancelled_waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await cancelled_waiter
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await await_task(cancelled_waiter)
     release.set()
 
-    result = await surviving_waiter
+    result = await await_task(surviving_waiter)
     assert result.status == "published"
     assert registry.diagnostics == ()
 
 
-async def test_cancelled_refresh_does_not_publish() -> None:
-    entered = asyncio.Event()
+async def test_cancelled_refresh_does_not_publish(task_group) -> None:
+    entered = anyio.Event()
 
     async def refresh(context):
         entered.set()
         while not context.signal.is_cancelled():
-            await asyncio.sleep(0)
+            await anyio.sleep(0)
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
     initial = provider(refresh_models=refresh)
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", initial)
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
     assert registry.cancel_refresh("local", "source") is True
-    result = await pending
+    result = await await_task(pending)
 
     assert result.status == "cancelled"
     assert registry.effective("local").definition is initial  # type: ignore[union-attr]
 
 
-async def test_timeout_then_immediate_retry_starts_fresh_and_publishes() -> None:
+async def test_timeout_then_immediate_retry_starts_fresh_and_publishes(task_group) -> None:
     calls = 0
 
     async def refresh(context):
         nonlocal calls
         calls += 1
         if calls == 1:
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         return ProviderModelSnapshot((ProviderModel("fresh"),), "fresh")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
 
     timed_out = await registry.refresh("local", timeout_seconds=0.01)
@@ -868,8 +873,8 @@ async def test_timeout_then_immediate_retry_starts_fresh_and_publishes() -> None
     assert registry.effective("local").definition.models[0].id == "fresh"  # type: ignore[union-attr]
 
 
-async def test_cancel_then_immediate_retry_starts_fresh_and_publishes() -> None:
-    entered = asyncio.Event()
+async def test_cancel_then_immediate_retry_starts_fresh_and_publishes(task_group) -> None:
+    entered = anyio.Event()
     calls = 0
 
     async def refresh(context):
@@ -877,113 +882,114 @@ async def test_cancel_then_immediate_retry_starts_fresh_and_publishes() -> None:
         calls += 1
         if calls == 1:
             entered.set()
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         return ProviderModelSnapshot((ProviderModel("fresh"),), "fresh")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
-    cancelled = asyncio.create_task(registry.refresh("local"))
+    cancelled = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
     assert registry.cancel_refresh("local", "source") is True
     retried = await registry.refresh("local", timeout_seconds=1.0)
 
-    assert (await cancelled).status == "cancelled"
+    assert (await await_task(cancelled)).status == "cancelled"
     assert retried.status == "published"
     assert calls == 2
     assert registry.effective("local").definition.models[0].id == "fresh"  # type: ignore[union-attr]
 
 
-async def test_reregistration_prevents_old_refresh_publication() -> None:
-    entered = asyncio.Event()
-    cancelled = asyncio.Event()
+async def test_reregistration_prevents_old_refresh_publication(task_group) -> None:
+    entered = anyio.Event()
+    cancelled = anyio.Event()
 
     async def refresh(context):
         entered.set()
         try:
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         finally:
             cancelled.set()
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
     replacement = provider(models=(ProviderModel("replacement"),), default_model="replacement")
 
     registry.register("source", replacement)
-    result = await pending
+    result = await await_task(pending)
 
     assert result.status == "cancelled"
     assert cancelled.is_set()
     assert registry.effective("local").definition is replacement  # type: ignore[union-attr]
 
 
-async def test_cancellation_resistant_old_callback_cannot_publish_stale_work() -> None:
-    entered = asyncio.Event()
-    release = asyncio.Event()
+async def test_cancellation_resistant_old_callback_cannot_publish_stale_work(task_group) -> None:
+    entered = anyio.Event()
+    release = anyio.Event()
 
     async def refresh(context):
         entered.set()
         try:
             await release.wait()
-        except asyncio.CancelledError:
-            await release.wait()
+        except anyio.get_cancelled_exc_class():
+            with anyio.fail_after(5, shield=True):
+                await release.wait()
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
     replacement = provider(models=(ProviderModel("replacement"),), default_model="replacement")
 
     registry.register("source", replacement)
-    result = await pending
+    result = await await_task(pending)
     release.set()
-    await asyncio.sleep(0)
+    await anyio.sleep(0)
 
     assert result.status == "cancelled"
     assert registry.effective("local").definition is replacement  # type: ignore[union-attr]
 
 
-async def test_unregister_cancels_refresh_and_restores_preceding_layer() -> None:
-    entered = asyncio.Event()
+async def test_unregister_cancels_refresh_and_restores_preceding_layer(task_group) -> None:
+    entered = anyio.Event()
 
     async def refresh(context):
         entered.set()
-        await asyncio.sleep(10)
+        await anyio.sleep(10)
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     preceding = provider(models=(ProviderModel("preceding"),), default_model="preceding")
     registry.register("source-a", preceding)
     registry.register("source-b", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
     registry.unregister("local", "source-b")
-    result = await pending
+    result = await await_task(pending)
 
     assert result.status == "cancelled"
     assert registry.effective("local").definition is preceding  # type: ignore[union-attr]
 
 
-async def test_retire_cancels_tasks_removes_layers_and_rejects_registration() -> None:
-    entered = asyncio.Event()
+async def test_retire_cancels_tasks_removes_layers_and_rejects_registration(task_group) -> None:
+    entered = anyio.Event()
 
     async def refresh(context):
         entered.set()
-        await asyncio.sleep(10)
+        await anyio.sleep(10)
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
     registry.retire()
-    result = await pending
+    result = await await_task(pending)
 
     assert result.status == "cancelled"
     assert registry.effective("local") is None
@@ -991,77 +997,79 @@ async def test_retire_cancels_tasks_removes_layers_and_rejects_registration() ->
         registry.register("source", provider())
 
 
-async def test_close_waits_without_recancelling_long_finally_cleanup() -> None:
-    entered = asyncio.Event()
-    cleanup_started = asyncio.Event()
-    cleanup_completed = asyncio.Event()
+async def test_close_waits_without_recancelling_long_finally_cleanup(task_group) -> None:
+    entered = anyio.Event()
+    cleanup_started = anyio.Event()
+    cleanup_completed = anyio.Event()
     cleanup_cancelled = False
-    release_cleanup = asyncio.Event()
+    release_cleanup = anyio.Event()
 
     async def refresh(context):
         nonlocal cleanup_cancelled
         entered.set()
         try:
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         finally:
             cleanup_started.set()
             try:
-                await release_cleanup.wait()
-            except asyncio.CancelledError:
+                with anyio.fail_after(5, shield=True):
+                    await release_cleanup.wait()
+            except anyio.get_cancelled_exc_class():
                 cleanup_cancelled = True
                 raise
             cleanup_completed.set()
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     registry = runtime.provider_registry
     registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
     runtime.retire()
     await cleanup_started.wait()
-    close = asyncio.create_task(runtime.aclose())
-    await asyncio.sleep(0.15)
+    close = start_task(task_group, runtime.aclose())
+    await anyio.sleep(0.15)
 
     assert PROVIDER_DISCOVERY_CANCELLATION_TIMEOUT_SECONDS > 0.1
-    assert close.done() is False
+    assert task_done(close) is False
     assert cleanup_cancelled is False
     assert cleanup_completed.is_set() is False
     release_cleanup.set()
-    close_result = await asyncio.wait_for(close, timeout=0.5)
+    close_result = await wait_for(close, timeout=0.5)
     assert close_result.drained is True
     assert close_result.contained_discovery_tasks == 0
     assert cleanup_completed.is_set()
-    assert (await pending).status == "cancelled"
+    assert (await await_task(pending)).status == "cancelled"
     assert not _live_discovery_tasks()
 
 
-async def test_close_reports_blocked_finally_as_contained_without_recancelling() -> None:
-    entered = asyncio.Event()
-    cleanup_started = asyncio.Event()
-    release_cleanup = asyncio.Event()
+async def test_close_reports_blocked_finally_as_contained_without_recancelling(task_group) -> None:
+    entered = anyio.Event()
+    cleanup_started = anyio.Event()
+    release_cleanup = anyio.Event()
     cleanup_cancelled = False
 
     async def refresh(context):
         nonlocal cleanup_cancelled
         entered.set()
         try:
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         finally:
             cleanup_started.set()
             try:
-                await release_cleanup.wait()
-            except asyncio.CancelledError:
+                with anyio.fail_after(5, shield=True):
+                    await release_cleanup.wait()
+            except anyio.get_cancelled_exc_class():
                 cleanup_cancelled = True
                 raise
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     registry = runtime.provider_registry
     registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
-    close_result = await asyncio.wait_for(runtime.aclose(), timeout=0.75)
+    close_result = await wait_for(runtime.aclose(), timeout=0.75)
 
     assert cleanup_started.is_set()
     assert cleanup_cancelled is False
@@ -1071,53 +1079,57 @@ async def test_close_reports_blocked_finally_as_contained_without_recancelling()
     assert discovery_task in _SUPERVISED_DISCOVERY_TASKS
 
     release_cleanup.set()
-    await asyncio.wait_for(
-        asyncio.gather(discovery_task, return_exceptions=True),
+    await wait_for(
+        collect_results(discovery_task, return_exceptions=True),
         timeout=0.5,
     )
-    await asyncio.sleep(0)
+    await anyio.sleep(0)
     final_close_result = await runtime.aclose()
     assert final_close_result.drained is True
     assert discovery_task not in _SUPERVISED_DISCOVERY_TASKS
-    assert (await pending).status == "cancelled"
+    assert (await await_task(pending)).status == "cancelled"
 
 
-async def test_replaced_cancellation_hostile_discovery_cannot_publish_when_it_finishes() -> None:
-    entered = asyncio.Event()
-    ignored_cancellation = asyncio.Event()
-    release = asyncio.Event()
+async def test_replaced_cancellation_hostile_discovery_cannot_publish_when_it_finishes(
+    task_group,
+) -> None:
+    entered = anyio.Event()
+    ignored_cancellation = anyio.Event()
+    release = anyio.Event()
 
     async def refresh(context):
         while not release.is_set():
             entered.set()
             try:
                 await release.wait()
-            except asyncio.CancelledError:
+            except anyio.get_cancelled_exc_class():
                 ignored_cancellation.set()
+                with anyio.fail_after(5, shield=True):
+                    await release.wait()
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
     replacement = provider(models=(ProviderModel("replacement"),), default_model="replacement")
 
     registry.register("source", replacement)
-    assert (await asyncio.wait_for(pending, timeout=0.5)).status == "cancelled"
+    assert (await wait_for(pending, timeout=0.5)).status == "cancelled"
     assert ignored_cancellation.is_set()
     assert len(registry._discovery_tasks) == 1  # type: ignore[attr-defined]
 
     release.set()
-    await asyncio.wait_for(next(iter(registry._discovery_tasks)), timeout=0.5)  # type: ignore[attr-defined]
-    await asyncio.sleep(0)
+    await wait_for(next(iter(registry._discovery_tasks)), timeout=0.5)  # type: ignore[attr-defined]
+    await anyio.wait_all_tasks_blocked()
     assert registry.effective("local").definition is replacement  # type: ignore[union-attr]
     assert not registry._discovery_tasks  # type: ignore[attr-defined]
 
 
-async def test_cancellation_hostile_discovery_is_boundedly_contained_and_owned() -> None:
-    entered = asyncio.Event()
-    suppressed = asyncio.Event()
-    release = asyncio.Event()
+async def test_cancellation_hostile_discovery_is_boundedly_contained_and_owned(task_group) -> None:
+    entered = anyio.Event()
+    suppressed = anyio.Event()
+    release = anyio.Event()
     cancellation_count = 0
 
     async def refresh(context):
@@ -1126,32 +1138,34 @@ async def test_cancellation_hostile_discovery_is_boundedly_contained_and_owned()
         while not release.is_set():
             try:
                 await release.wait()
-            except asyncio.CancelledError:
+            except anyio.get_cancelled_exc_class():
                 cancellation_count += 1
                 suppressed.set()
+                with anyio.fail_after(5, shield=True):
+                    await release.wait()
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     registry = runtime.provider_registry
     registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
-    close_result = await asyncio.wait_for(runtime.aclose(), timeout=0.75)
+    close_result = await wait_for(runtime.aclose(), timeout=0.75)
 
     assert close_result.drained is False
     assert close_result.contained_discovery_tasks == 1
     assert suppressed.is_set()
     assert cancellation_count == 1
-    assert (await pending).status == "cancelled"
+    assert (await await_task(pending)).status == "cancelled"
     assert len(registry._discovery_tasks) == 1  # type: ignore[attr-defined]
     assert len(_live_discovery_tasks()) == 1
     discovery_task = next(iter(registry._discovery_tasks))  # type: ignore[attr-defined]
     assert discovery_task in _SUPERVISED_DISCOVERY_TASKS
 
     release.set()
-    await asyncio.wait_for(discovery_task, timeout=0.5)
-    await asyncio.sleep(0)
+    await wait_for(discovery_task, timeout=0.5)
+    await anyio.sleep(0)
     final_close_result = await runtime.aclose()
     assert final_close_result.drained is True
     assert discovery_task not in _SUPERVISED_DISCOVERY_TASKS
@@ -1159,62 +1173,63 @@ async def test_cancellation_hostile_discovery_is_boundedly_contained_and_owned()
     assert registry.effective("local") is None
 
 
-def _live_discovery_tasks() -> list[asyncio.Task[object]]:
+def _live_discovery_tasks() -> list[anyio.TaskInfo]:
     return [
         task
-        for task in asyncio.all_tasks()
-        if not task.done() and task.get_name().startswith("tau-provider-discovery:")
+        for task in anyio.get_running_tasks()
+        if task.name.startswith("tau-provider-discovery:")
     ]
 
 
-async def test_reset_retains_outgoing_registry_for_later_async_drain() -> None:
-    entered = asyncio.Event()
-    cleanup_started = asyncio.Event()
-    release_cleanup = asyncio.Event()
+async def test_reset_retains_outgoing_registry_for_later_async_drain(task_group) -> None:
+    entered = anyio.Event()
+    cleanup_started = anyio.Event()
+    release_cleanup = anyio.Event()
 
     async def refresh(context):
         entered.set()
         try:
-            await asyncio.sleep(10)
+            await anyio.sleep(10)
         finally:
             cleanup_started.set()
-            await release_cleanup.wait()
+            with anyio.fail_after(5, shield=True):
+                await release_cleanup.wait()
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     old_registry = runtime.provider_registry
     old_registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(old_registry.refresh("local"))
+    pending = start_task(task_group, old_registry.refresh("local"))
     await entered.wait()
 
     runtime.reset_for_reload()
     await cleanup_started.wait()
-    close = asyncio.create_task(runtime.aclose())
-    await asyncio.sleep(0.15)
+    close = start_task(task_group, runtime.aclose())
+    await anyio.sleep(0.15)
 
-    assert close.done() is False
+    assert task_done(close) is False
     release_cleanup.set()
-    close_result = await close
+    close_result = await await_task(close)
     assert close_result.drained is True
-    assert (await pending).status == "cancelled"
+    assert (await await_task(pending)).status == "cancelled"
     assert not old_registry._discovery_tasks  # type: ignore[attr-defined]
 
 
-async def test_runtime_close_drains_owned_refresh_and_is_idempotent() -> None:
-    entered = asyncio.Event()
+async def test_runtime_close_drains_owned_refresh_and_is_idempotent(task_group) -> None:
+    entered = anyio.Event()
 
     async def refresh(context):
         entered.set()
-        await asyncio.sleep(10)
+        await anyio.sleep(10)
         return ProviderModelSnapshot((ProviderModel("stale"),), "stale")
 
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     registry = runtime.provider_registry
     registry.register("source", provider(refresh_models=refresh))
-    pending = asyncio.create_task(registry.refresh("local"))
+    pending = start_task(task_group, registry.refresh("local"))
     await entered.wait()
 
     await runtime.aclose()
-    result = await pending
+    result = await await_task(pending)
     await runtime.aclose()
 
     assert result.status == "cancelled"
@@ -1222,7 +1237,7 @@ async def test_runtime_close_drains_owned_refresh_and_is_idempotent() -> None:
     assert registry.effective("local") is None
 
 
-async def test_setup_failure_removes_provider_layers(tmp_path: Path) -> None:
+async def test_setup_failure_removes_provider_layers(task_group, tmp_path: Path) -> None:
     paths = TauResourcePaths(
         root=tmp_path / "tau",
         cwd=tmp_path / "project",
@@ -1244,7 +1259,7 @@ def setup(tau):
 """,
         encoding="utf-8",
     )
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
 
     runtime.load(paths, extra_paths=(extension,), include_resource_dirs=False)
 
@@ -1253,6 +1268,7 @@ def setup(tau):
 
 
 async def test_same_name_extension_paths_shadow_and_restore_exact_provider_layer(
+    task_group,
     tmp_path: Path,
 ) -> None:
     paths = TauResourcePaths(
@@ -1266,7 +1282,7 @@ async def test_same_name_extension_paths_shadow_and_restore_exact_provider_layer
     second_path.parent.mkdir()
     first_path.write_text(_provider_extension_body("first"), encoding="utf-8")
     second_path.write_text(_provider_extension_body("second"), encoding="utf-8")
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
 
     runtime.load(paths, extra_paths=(first_path,), include_resource_dirs=False)
     first_effective = runtime.provider_registry.effective("local")
@@ -1288,6 +1304,7 @@ async def test_same_name_extension_paths_shadow_and_restore_exact_provider_layer
 
 
 async def test_same_name_failed_setup_preserves_first_exact_provider_layer(
+    task_group,
     tmp_path: Path,
 ) -> None:
     paths = TauResourcePaths(
@@ -1304,7 +1321,7 @@ async def test_same_name_failed_setup_preserves_first_exact_provider_layer(
         _provider_extension_body("second", fail_setup=True),
         encoding="utf-8",
     )
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
 
     runtime.load(paths, extra_paths=(first_path,), include_resource_dirs=False)
     first_effective = runtime.provider_registry.effective("local")
@@ -1320,6 +1337,7 @@ async def test_same_name_failed_setup_preserves_first_exact_provider_layer(
 
 
 async def test_reloading_same_exact_extension_source_keeps_first_registration(
+    task_group,
     tmp_path: Path,
 ) -> None:
     paths = TauResourcePaths(
@@ -1329,7 +1347,7 @@ async def test_reloading_same_exact_extension_source_keeps_first_registration(
     )
     extension_path = tmp_path / "shared.py"
     extension_path.write_text(_provider_extension_body("first"), encoding="utf-8")
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
 
     runtime.load(paths, extra_paths=(extension_path,), include_resource_dirs=False)
     first_effective = runtime.provider_registry.effective("local")
@@ -1352,6 +1370,7 @@ async def test_reloading_same_exact_extension_source_keeps_first_registration(
 
 
 async def test_extension_api_registers_provider_and_reload_retires_generation(
+    task_group,
     tmp_path: Path,
 ) -> None:
     paths = TauResourcePaths(
@@ -1374,7 +1393,7 @@ def setup(tau):
 """,
         encoding="utf-8",
     )
-    runtime = ExtensionRuntime()
+    runtime = ExtensionRuntime(task_group=task_group)
     runtime.load(paths, extra_paths=(extension,), include_resource_dirs=False)
     old_registry = runtime.provider_registry
     old_generation = old_registry.generation_id
@@ -1411,6 +1430,7 @@ async def test_frozen_compat_is_copied_to_mutable_json_at_runtime_boundary() -> 
 
 
 async def test_dynamic_provider_operations_never_call_durable_write_paths(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def reject_write(*args, **kwargs):
@@ -1422,7 +1442,7 @@ async def test_dynamic_provider_operations_never_call_durable_write_paths(
     async def refresh(context):
         return ProviderModelSnapshot((ProviderModel("fresh"),), "fresh")
 
-    registry = DynamicProviderRegistry(generation_id="generation-1")
+    registry = DynamicProviderRegistry(generation_id="generation-1", task_group=task_group)
     registry.register("extension", provider(refresh_models=refresh))
     result = await registry.refresh("local")
     assert result.status == "published"
@@ -1462,17 +1482,17 @@ async def test_dynamic_transport_merges_headers_and_supports_custom_auth() -> No
         credential_store=MemoryCredentials(),  # type: ignore[arg-type]
         environment={},
     )
-    observed: list[httpx.Request] = []
+    observed: list[httpx2.Request] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx2.Request) -> httpx2.Response:
         observed.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             text='data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
             headers={"content-type": "text/event-stream"},
         )
 
-    runtime._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))  # type: ignore[attr-defined]
+    runtime._client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))  # type: ignore[attr-defined]
     runtime._owns_client = True  # type: ignore[attr-defined]
     _ = [
         event
@@ -1522,11 +1542,11 @@ async def test_dynamic_openai_transport_emits_conditional_authorization(with_key
         environment={},
     )
     assert isinstance(runtime, OpenAICompatibleProvider)
-    observed: list[httpx.Request] = []
+    observed: list[httpx2.Request] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx2.Request) -> httpx2.Response:
         observed.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
             'data: {"choices":[{"finish_reason":"stop"}]}\n\n'
@@ -1534,7 +1554,7 @@ async def test_dynamic_openai_transport_emits_conditional_authorization(with_key
             headers={"content-type": "text/event-stream"},
         )
 
-    runtime._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    runtime._client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
     runtime._owns_client = True
     events = [
         event
@@ -1564,15 +1584,15 @@ async def test_dynamic_transport_does_not_infer_endpoint_from_model_name(model_i
     assert isinstance(runtime, OpenAICompatibleProvider)
     urls: list[str] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    def handle(request: httpx2.Request) -> httpx2.Response:
         urls.append(str(request.url))
-        return httpx.Response(
+        return httpx2.Response(
             200,
             text='data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
             headers={"content-type": "text/event-stream"},
         )
 
-    runtime._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    runtime._client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
     runtime._owns_client = True
     _ = [
         event

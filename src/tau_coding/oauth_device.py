@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
+
+import anyio
 
 from tau_coding.oauth import OAuthError
 
@@ -30,8 +31,8 @@ async def poll_oauth_device_code[T](
     interval_seconds: float | None = None,
     expires_in_seconds: float | None = None,
     wait_before_first_poll: bool = False,
-    cancel_event: asyncio.Event | None = None,
-    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    cancel_event: anyio.Event | None = None,
+    sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> T:
     """Poll an OAuth device flow with RFC 8628 timing and cancellation."""
@@ -75,7 +76,7 @@ def _poll_interval(value: float | None) -> float:
 
 async def _wait(
     seconds: float,
-    cancel_event: asyncio.Event | None,
+    cancel_event: anyio.Event | None,
     *,
     sleep: Callable[[float], Awaitable[None]],
 ) -> None:
@@ -86,24 +87,18 @@ async def _wait(
         await sleep(seconds)
         return
 
-    async def run_sleep() -> None:
+    async with anyio.create_task_group() as tasks:
+
+        async def watch_cancellation() -> None:
+            await cancel_event.wait()
+            tasks.cancel_scope.cancel()
+
+        tasks.start_soon(watch_cancellation)
         await sleep(seconds)
-
-    sleep_task: asyncio.Task[None] = asyncio.create_task(run_sleep())
-    cancel_task = asyncio.create_task(cancel_event.wait())
-    done, pending = await asyncio.wait(
-        {sleep_task, cancel_task},
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    for task in pending:
-        task.cancel()
-    if cancel_task in done and cancel_event.is_set():
-        sleep_task.cancel()
-        raise OAuthError("Login cancelled")
-    cancel_task.cancel()
-    await sleep_task
+        tasks.cancel_scope.cancel()
+    _raise_if_cancelled(cancel_event)
 
 
-def _raise_if_cancelled(cancel_event: asyncio.Event | None) -> None:
+def _raise_if_cancelled(cancel_event: anyio.Event | None) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise OAuthError("Login cancelled")

@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 from rich.text import Text
-from typer.testing import CliRunner
 
+from conftest import invoke_cli
 from tau_coding import cli
 
 
@@ -32,7 +32,7 @@ def test_command_help_never_starts_tui(monkeypatch: pytest.MonkeyPatch, command:
 
     monkeypatch.setattr(cli, "run_openai_tui", unexpected)
     monkeypatch.setattr(cli, "_cached_startup_update_notice", unexpected)
-    result = CliRunner().invoke(cli.app, [command, "--help"])
+    result = invoke_cli(cli.app, [command, "--help"])
 
     output = Text.from_ansi(result.output).plain
     assert result.exit_code == 0
@@ -59,7 +59,7 @@ def test_literal_help_tokens_remain_prompt_text(
 
     monkeypatch.setattr(cli, "run_openai_tui", fake_tui)
     monkeypatch.setattr(cli, "_cached_startup_update_notice", lambda: None)
-    result = CliRunner().invoke(cli.app, args)
+    result = invoke_cli(cli.app, args)
 
     assert result.exit_code == 0
     assert prompts == [prompt]
@@ -81,7 +81,7 @@ def test_print_mode_preserves_help_tokens_without_terminal_validation(
     monkeypatch.setattr(cli, "run_openai_print_mode", fake_print)
     monkeypatch.setattr(cli, "_startup_update_notice", lambda: None)
     monkeypatch.setattr(cli, "_require_interactive_terminal", unexpected)
-    result = CliRunner().invoke(cli.app, [*mode_args, "skills", "--help"])
+    result = invoke_cli(cli.app, [*mode_args, "skills", "--help"])
 
     assert result.exit_code == 0
     assert prompts == ["skills --help"]
@@ -98,7 +98,7 @@ def test_rpc_mode_does_not_require_a_terminal(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(cli, "run_openai_rpc_mode", fake_rpc)
     monkeypatch.setattr(cli, "_require_interactive_terminal", unexpected)
-    result = CliRunner().invoke(cli.app, ["--mode", "rpc"])
+    result = invoke_cli(cli.app, ["--mode", "rpc"])
 
     assert result.exit_code == 0
     assert calls == [True]
@@ -146,7 +146,7 @@ def test_headless_tui_fails_before_preparation(
     monkeypatch.setattr(cli, "run_tui_app", unexpected)
     monkeypatch.setattr(cli, "startup_release_notes_notice", unexpected)
     monkeypatch.setattr(cli, "_cached_startup_update_notice", lambda: None)
-    result = CliRunner().invoke(cli.app, args)
+    result = invoke_cli(cli.app, args)
 
     output = Text.from_ansi(result.output).plain
     assert result.exit_code == 2

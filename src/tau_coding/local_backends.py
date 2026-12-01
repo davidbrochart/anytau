@@ -8,7 +8,6 @@ and session/model selection.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -16,14 +15,18 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, Protocol
 
+import anyio
+from anyio.abc import TaskGroup
+
 from tau_agent.harness import SimpleCancellationToken
+from tau_coding._tasks import BackgroundTask, await_task, shield, start_task, task_done
 from tau_coding.extensions.provider_registry import (
     DynamicProviderRegistry,
     ProviderLayerToken,
 )
 
 LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS = 0.25
-_SUPERVISED_LOCAL_OPERATION_TASKS: set[asyncio.Task[object]] = set()
+_SUPERVISED_LOCAL_OPERATION_TASKS: set[BackgroundTask[LocalOperationResult]] = set()
 
 LocalFieldKind = Literal["text", "secret", "choice"]
 LocalConnectionState = Literal[
@@ -537,7 +540,7 @@ class LocalBackend:
 @dataclass(eq=False, slots=True)
 class _Operation:
     signal: SimpleCancellationToken
-    task: asyncio.Task[LocalOperationResult]
+    task: BackgroundTask[LocalOperationResult]
     progress: list[LocalProgress]
     listeners: list[ProgressCallback]
     latest_progress: LocalProgress | None = None
@@ -566,6 +569,10 @@ class LocalBackendRegistry:
         self._sequence = 0
         self._operations: dict[tuple[LocalBackendLayerToken, LocalAction], _Operation] = {}
         self._retired = False
+
+    @property
+    def task_group(self) -> TaskGroup | None:
+        return self._providers.task_group
 
     @property
     def generation_id(self) -> str:
@@ -669,7 +676,7 @@ class LocalBackendRegistry:
     def operation_running(self, backend_id: str, action: LocalAction) -> bool:
         """Return whether one effective backend action is still in flight."""
         return any(
-            token.backend_id == backend_id and operation == action and not state.task.done()
+            token.backend_id == backend_id and operation == action and not task_done(state.task)
             for (token, operation), state in self._operations.items()
         )
 
@@ -684,7 +691,9 @@ class LocalBackendRegistry:
             (
                 state
                 for (token, operation), state in self._operations.items()
-                if token.backend_id == backend_id and operation == action and not state.task.done()
+                if token.backend_id == backend_id
+                and operation == action
+                and not task_done(state.task)
             ),
             None,
         )
@@ -883,9 +892,11 @@ class LocalBackendRegistry:
         self.retire()
         operations = tuple(self._operations.values())
         if operations:
-            await asyncio.gather(
-                *(_cancel_and_drain_operation(operation) for operation in operations),
-                return_exceptions=True,
+            await anyio.gather(
+                *(
+                    _cancel_and_drain_operation(operation, self.task_group)
+                    for operation in operations
+                ),
             )
 
     async def _run(
@@ -917,7 +928,8 @@ class LocalBackendRegistry:
             _is_current=lambda: self._token_is_current(token),
             _progress=lambda item: _record_progress(_redact_progress(item, secrets), operation),
         )
-        task = asyncio.create_task(
+        task = start_task(
+            self.task_group,
             self._invoke_operation(context, callback, progress_events, secrets),
             name=f"tau-local-backend:{token.source_id}:{token.backend_id}:{action}",
         )
@@ -929,7 +941,7 @@ class LocalBackendRegistry:
         )
         self._operations[key] = operation
         try:
-            result = await task
+            result = await await_task(task)
         finally:
             if self._operations.get(key) is operation:
                 self._operations.pop(key, None)
@@ -951,7 +963,7 @@ class LocalBackendRegistry:
         try:
             value = callback(context)
             value = await value if inspect.isawaitable(value) else value
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             context.signal.cancel()
             return LocalOperationResult(progress=tuple(progress_events), cancelled=True)
         except Exception:
@@ -1039,27 +1051,27 @@ def _request_operation_cancellation(operation: _Operation) -> bool:
     if operation.cancellation_requested:
         return False
     operation.cancellation_requested = True
-    if not operation.task.done():
+    if not task_done(operation.task):
         operation.task.cancel()
     return True
 
 
-async def _cancel_and_drain_operation(operation: _Operation) -> bool:
+async def _cancel_and_drain_operation(operation: _Operation, task_group: TaskGroup | None) -> bool:
     """Wait through one bounded cancellation window without re-cancelling."""
-    if operation.task.done():
+    if task_done(operation.task):
         return True
     _request_operation_cancellation(operation)
     _SUPERVISED_LOCAL_OPERATION_TASKS.add(operation.task)
-    operation.task.add_done_callback(_release_supervised_operation)
+    start_task(task_group, _release_supervised_operation(operation.task))
     try:
-        async with asyncio.timeout(LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS):
-            await asyncio.shield(operation.task)
+        with anyio.fail_after(LOCAL_OPERATION_CANCELLATION_TIMEOUT_SECONDS):
+            await await_task(operation.task)
     except TimeoutError:
-        return operation.task.done()
-    except asyncio.CancelledError:
+        return task_done(operation.task)
+    except anyio.get_cancelled_exc_class():
         # The cleanup owner itself was cancelled.  The task remains supervised
         # and receives no second cancellation while its backend unwinds.
-        if operation.task.done():
+        if task_done(operation.task):
             return True
         raise
     except Exception:
@@ -1067,10 +1079,9 @@ async def _cancel_and_drain_operation(operation: _Operation) -> bool:
     return True
 
 
-def _release_supervised_operation(task: asyncio.Task[object]) -> None:
+async def _release_supervised_operation(task: BackgroundTask[LocalOperationResult]) -> None:
+    await shield(task.wait())
     _SUPERVISED_LOCAL_OPERATION_TASKS.discard(task)
-    with suppress(asyncio.CancelledError):
-        task.exception()
 
 
 def _validate_values(

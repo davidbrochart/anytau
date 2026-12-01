@@ -1,6 +1,6 @@
 """Pi-style final text renderer for print mode."""
 
-import typer
+import sys
 
 from tau_agent.events import MessageEndEvent
 from tau_agent.messages import AssistantMessage
@@ -31,8 +31,8 @@ class FinalTextRenderer:
     def finish(self) -> bool:
         if self._failed:
             for message in self._error_messages:
-                typer.echo(f"Error: {message}", err=True)
+                print(f"Error: {message}", file=sys.stderr, flush=True)
             return False
         if self._last_assistant_text:
-            typer.echo(self._last_assistant_text)
+            print(self._last_assistant_text, flush=True)
         return True

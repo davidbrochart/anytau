@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from inspect import isawaitable
 from time import monotonic_ns
+
+import anyio
 
 from tau_agent.events import (
     AgentEndEvent,
@@ -428,7 +429,7 @@ async def _run_tool(
     try:
         result = await tool.execute(call.id, call.arguments, signal, on_update)
         return result, False, updates
-    except asyncio.CancelledError:
+    except anyio.get_cancelled_exc_class():
         raise
     except Exception as exc:  # noqa: BLE001 - tools are an isolation boundary
         return _error_result(str(exc)), True, updates

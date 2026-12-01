@@ -12,6 +12,7 @@ from uuid import uuid4
 from tau_agent.messages import AgentMessage, ToolResultMessage
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
+from tau_coding._tasks import BackgroundTask, start_task
 
 if TYPE_CHECKING:
     from anytext import events
@@ -1064,6 +1065,10 @@ class ExtensionAPI:
         """Return read-only session context."""
         self._generation.assert_active()
         return self._context
+
+    def start_task[T](self, awaitable: Awaitable[T]) -> BackgroundTask[T]:
+        """Start work in the frontend task group."""
+        return start_task(self._runtime.task_group, awaitable)
 
     def set_inference_provider(self, route: str | None) -> str:
         """Select or reset the active Hugging Face session route."""

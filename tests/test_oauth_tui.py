@@ -1,10 +1,10 @@
-import asyncio
-
+import anyio
 import pytest
 from anytext.app import App
 from anytext.geometry import Region
 from anytext.widgets import Input, Static
 
+from tau_coding._tasks import await_task, start_task
 from tau_coding.oauth_types import OAuthAuthInfo, OAuthDeviceCodeInfo, OAuthPrompt
 from tau_coding.provider_catalog import builtin_provider_entry
 from tau_coding.tui.app import OAuthLoginScreen, TauTuiApp
@@ -20,7 +20,7 @@ def _login_screen(url: str = LONG_URL) -> OAuthLoginScreen:
 
     async def fake_login(callbacks):
         callbacks.on_auth(OAuthAuthInfo(url=url, instructions="Complete login in your browser."))
-        await asyncio.Event().wait()
+        await anyio.Event().wait()
 
     return OAuthLoginScreen(provider, theme=TAU_DARK_THEME, login=fake_login)
 
@@ -86,7 +86,7 @@ async def test_oauth_device_code_screen_leaves_the_clipboard_alone() -> None:
                 verification_uri="https://github.com/login/device",
             )
         )
-        await asyncio.Event().wait()
+        await anyio.Event().wait()
 
     screen = OAuthLoginScreen(provider, theme=TAU_DARK_THEME, login=fake_login)
     copied: list[str] = []
@@ -126,7 +126,7 @@ async def test_oauth_screen_fits_a_short_terminal() -> None:
 
 
 @pytest.mark.anyio
-async def test_oauth_screen_accepts_blank_provider_prompt() -> None:
+async def test_oauth_screen_accepts_blank_provider_prompt(task_group) -> None:
     provider = builtin_provider_entry("github-copilot")
     assert provider is not None
     screen = OAuthLoginScreen(provider, theme=TAU_DARK_THEME)
@@ -141,13 +141,14 @@ async def test_oauth_screen_accepts_blank_provider_prompt() -> None:
 
     app = TestApp()
     async with app.run_test() as pilot:
-        prompt_task = asyncio.create_task(
-            screen._prompt_for_code(OAuthPrompt(message="Enterprise domain", allow_empty=True))
+        prompt_task = start_task(
+            task_group,
+            screen._prompt_for_code(OAuthPrompt(message="Enterprise domain", allow_empty=True)),
         )
         await pilot.pause()
         screen.query_one("#login-oauth-code", Input).value = ""
         await pilot.press("enter")
         await pilot.pause()
 
-        assert await prompt_task == ""
+        assert await await_task(prompt_task) == ""
         assert str(screen.query_one("#login-help", Static).render()) == "Enterprise domain"

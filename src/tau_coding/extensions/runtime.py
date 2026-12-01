@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -11,7 +10,9 @@ from pathlib import Path
 from time import time_ns
 from typing import Literal, Protocol, cast
 
-import httpx
+import anyio
+import httpx2
+from anyio.abc import TaskGroup
 
 import tau_coding.built_in_extensions as built_in_extension_registry
 from tau_agent.events import AgentEvent, AgentStartEvent
@@ -214,14 +215,16 @@ class ExtensionRuntime:
         self,
         *,
         ui: UiBridge | None = None,
+        task_group: TaskGroup | None = None,
         durable_providers: Sequence[ProviderConfig] = (),
         credentials: CredentialReader | None = None,
         environment: Mapping[str, str] | None = None,
         built_in_extensions: Sequence[BuiltInExtension] | None = None,
         paths: TauPaths | None = None,
         built_in_credentials: CredentialStore | None = None,
-        built_in_http_client: httpx.AsyncClient | None = None,
+        built_in_http_client: httpx2.AsyncClient | None = None,
     ) -> None:
+        self.task_group = task_group
         self._generation = ExtensionGeneration()
         self._built_in_extensions = tuple(
             built_in_extension_registry.BUILT_IN_EXTENSIONS
@@ -255,6 +258,7 @@ class ExtensionRuntime:
         self._provider_registry = DynamicProviderRegistry(
             self._durable_providers,
             generation_id=self._generation.id,
+            task_group=self.task_group,
             credentials=credentials,
             environment=environment,
         )
@@ -376,9 +380,9 @@ class ExtensionRuntime:
             self._local_backend_registry,
         )
         try:
-            _, provider_results = await asyncio.gather(
-                asyncio.gather(*(registry.aclose() for registry in backend_registries)),
-                asyncio.gather(*(registry.aclose() for registry in provider_registries)),
+            _, provider_results = await anyio.gather(
+                anyio.gather(*(registry.aclose() for registry in backend_registries)),
+                anyio.gather(*(registry.aclose() for registry in provider_registries)),
             )
             self._retired_provider_registries = [
                 registry
@@ -422,6 +426,7 @@ class ExtensionRuntime:
         self._provider_registry = DynamicProviderRegistry(
             self._durable_providers,
             generation_id=self._generation.id,
+            task_group=self.task_group,
             credentials=self._provider_credentials,
             environment=self._provider_environment,
         )
@@ -830,7 +835,7 @@ class ExtensionRuntime:
         return self._built_in_context.credential_store
 
     @property
-    def built_in_http_client(self) -> httpx.AsyncClient | None:
+    def built_in_http_client(self) -> httpx2.AsyncClient | None:
         """Return the externally owned HTTP client used by trusted built-ins."""
         return self._built_in_context.http_client
 

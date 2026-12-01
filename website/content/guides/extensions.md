@@ -503,22 +503,22 @@ so they cannot `await` a dialog directly. Instead, spawn a task on the
 running event loop and return immediately:
 
 ```python
-import asyncio
-
 def _handler(args, context):
     async def _menu():
         choice = await context.api.context.ui.select("Action", ["deploy", "cancel"])
         if choice and choice != "cancel":
             context.api.send_user_message(f"run {choice}")
-    asyncio.get_running_loop().create_task(_menu())
+    context.api.start_task(_menu())
     return None  # any returned text opens a modal the user must dismiss first
 
 def setup(tau):
     tau.register_command("menu", _handler)
 ```
 
-The task runs on the same event loop as the session, so awaiting the dialog
-there is safe. (A tool executor, which is already `async`, can `await
+The task belongs to the running session and receives cancellation when the
+frontend exits. Code embedding the session API directly can establish this
+lifetime with `async with anytau.task_scope() as task_group:` and pass that group to
+`CodingSession.load(..., task_group=task_group)`. (A tool executor, which is already `async`, can `await
 tau.context.ui...` directly.)
 
 ### Sidebar sections

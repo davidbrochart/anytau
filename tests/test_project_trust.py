@@ -1,23 +1,24 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 
+import anyio
 import pytest
 from anytext.app import App
 from anytext.color import Color
 from anytext.containers import Vertical
 from anytext.widgets import Label, ListItem, ListView, Static
-from typer.testing import CliRunner
 
+from conftest import invoke_cli
 from tau_agent.provider import ModelProvider
 from tau_agent.session import SessionEntry
 from tau_coding import SessionManager, jsonl_session_storage
 from tau_coding import project_trust as project_trust_module
+from tau_coding._tasks import cancellation_error
 from tau_coding.cli import app
 from tau_coding.paths import TauPaths
 from tau_coding.project_trust import (
@@ -343,7 +344,9 @@ class _Storage:
 
 
 @pytest.mark.anyio
-async def test_project_extensions_need_trust_and_additional_opt_in(tmp_path: Path) -> None:
+async def test_project_extensions_need_trust_and_additional_opt_in(
+    task_group, tmp_path: Path
+) -> None:
     project = tmp_path / "project"
     extension_dir = project / ".tau/extensions"
     extension_dir.mkdir(parents=True)
@@ -370,7 +373,8 @@ async def test_project_extensions_need_trust_and_additional_opt_in(tmp_path: Pat
             storage=_Storage(),
             trust_override="decline",
             project_extensions_enabled=True,
-        )
+        ),
+        task_group=task_group,
     )
     assert not marker.exists()
     await declined.aclose()
@@ -381,7 +385,8 @@ async def test_project_extensions_need_trust_and_additional_opt_in(tmp_path: Pat
             storage=_Storage(),
             trust_override="approve",
             project_extensions_enabled=False,
-        )
+        ),
+        task_group=task_group,
     )
     assert not marker.exists()
     await trusted_without_opt_in.aclose()
@@ -392,14 +397,15 @@ async def test_project_extensions_need_trust_and_additional_opt_in(tmp_path: Pat
             storage=_Storage(),
             trust_override="approve",
             project_extensions_enabled=True,
-        )
+        ),
+        task_group=task_group,
     )
     assert marker.read_text(encoding="utf-8") == "imported"
     await trusted.aclose()
 
 
 def test_cli_rejects_conflicting_overrides() -> None:
-    result = CliRunner().invoke(app, ["--approve", "--no-approve", "--print", "hello"])
+    result = invoke_cli(app, ["--approve", "--no-approve", "--print", "hello"])
 
     assert result.exit_code != 0
     assert "cannot be used together" in result.output
@@ -453,6 +459,7 @@ def test_store_failures_preserve_prior_non_granting_bytes(
 
 @pytest.mark.anyio
 async def test_session_default_declines_project_input_and_explicit_approval_loads_it(
+    task_group,
     tmp_path: Path,
 ) -> None:
     project = tmp_path / "project"
@@ -466,9 +473,12 @@ async def test_session_default_declines_project_input_and_explicit_approval_load
         "resource_paths": resources,
     }
 
-    declined = await CodingSession.load(CodingSessionConfig(**common, storage=_Storage()))
+    declined = await CodingSession.load(
+        CodingSessionConfig(**common, storage=_Storage()), task_group=task_group
+    )
     approved = await CodingSession.load(
-        CodingSessionConfig(**common, storage=_Storage(), trust_override="approve")
+        CodingSessionConfig(**common, storage=_Storage(), trust_override="approve"),
+        task_group=task_group,
     )
 
     assert declined.project_trust_resolution is not None
@@ -478,7 +488,9 @@ async def test_session_default_declines_project_input_and_explicit_approval_load
 
 
 @pytest.mark.anyio
-async def test_destination_rebuild_drops_source_project_extensions(tmp_path: Path) -> None:
+async def test_destination_rebuild_drops_source_project_extensions(
+    task_group, tmp_path: Path
+) -> None:
     home_extensions = tmp_path / "home/.tau/extensions"
     source_extensions = tmp_path / "source/.tau/extensions"
     destination = tmp_path / "destination"
@@ -504,7 +516,8 @@ async def test_destination_rebuild_drops_source_project_extensions(tmp_path: Pat
             resource_paths=resources,
             trust_override="approve",
             project_extensions_enabled=True,
-        )
+        ),
+        task_group=task_group,
     )
     replacement = await CodingSession.load(
         CodingSessionConfig(
@@ -516,7 +529,8 @@ async def test_destination_rebuild_drops_source_project_extensions(tmp_path: Pat
             trust_override="decline",
             project_extensions_enabled=True,
             extension_runtime=source._extension_runtime,
-        )
+        ),
+        task_group=task_group,
     )
 
     assert "GLOBAL-GUIDELINE" in replacement.system_prompt
@@ -525,7 +539,7 @@ async def test_destination_rebuild_drops_source_project_extensions(tmp_path: Pat
 
 
 @pytest.mark.anyio
-async def test_failed_reload_preserves_complete_live_snapshot(tmp_path: Path) -> None:
+async def test_failed_reload_preserves_complete_live_snapshot(task_group, tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
     agents = project / "AGENTS.md"
@@ -538,7 +552,8 @@ async def test_failed_reload_preserves_complete_live_snapshot(tmp_path: Path) ->
             cwd=project,
             resource_paths=TauResourcePaths(root=tmp_path / "home/.tau", agents_root=None),
             trust_override="approve",
-        )
+        ),
+        task_group=task_group,
     )
     old_prompt = session.system_prompt
     old_runtime = session._extension_runtime
@@ -835,7 +850,7 @@ def test_resource_plan_always_rebinds_to_destination(tmp_path: Path) -> None:
     [("trust-run", "DESTINATION-CONTEXT"), ("decline-run", None)],
 )
 async def test_source_bound_plan_uses_destination_resources_for_trust_choice(
-    tmp_path: Path, choice: str, expected_text: str | None
+    task_group, tmp_path: Path, choice: str, expected_text: str | None
 ) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "destination"
@@ -873,7 +888,8 @@ async def test_source_bound_plan_uses_destination_resources_for_trust_choice(
             trust_interactive=True,
             trust_prompt=prompt,  # type: ignore[arg-type]
             project_extensions_enabled=True,
-        )
+        ),
+        task_group=task_group,
     )
 
     assert observed == [destination.resolve()]
@@ -887,7 +903,7 @@ async def test_source_bound_plan_uses_destination_resources_for_trust_choice(
 @pytest.mark.anyio
 @pytest.mark.parametrize("choice", ["trust-run", "decline-run"])
 async def test_failed_reload_does_not_commit_run_choice_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice: str
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice: str
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -909,7 +925,8 @@ async def test_failed_reload_does_not_commit_run_choice_cache(
             project_trust_coordinator=coordinator,
             trust_interactive=True,
             trust_prompt=prompt,  # type: ignore[arg-type]
-        )
+        ),
+        task_group=task_group,
     )
     (project / "AGENTS.md").write_text("NEW-CONTEXT", encoding="utf-8")
 
@@ -939,7 +956,7 @@ async def test_failed_reload_does_not_commit_run_choice_cache(
 
 @pytest.mark.anyio
 async def test_failed_project_extension_reload_re_resolves_trust(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -962,7 +979,8 @@ async def test_failed_project_extension_reload_re_resolves_trust(
             project_extensions_enabled=True,
             trust_interactive=True,
             trust_prompt=prompt,
-        )
+        ),
+        task_group=task_group,
     )
     extension = project / ".tau/extensions/project.py"
     extension.parent.mkdir(parents=True)
@@ -994,6 +1012,7 @@ async def test_failed_project_extension_reload_re_resolves_trust(
 
 @pytest.mark.anyio
 async def test_cancelled_destination_staging_leaves_source_session_and_cache_unchanged(
+    task_group,
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "source"
@@ -1013,7 +1032,8 @@ async def test_cancelled_destination_staging_leaves_source_session_and_cache_unc
             resource_paths=resources,
             project_trust_coordinator=coordinator,
             trust_override="approve",
-        )
+        ),
+        task_group=task_group,
     )
     source_prompt = active.system_prompt
     source_runtime = active._extension_runtime
@@ -1031,7 +1051,8 @@ async def test_cancelled_destination_staging_leaves_source_session_and_cache_unc
             project_trust_coordinator=coordinator,
             trust_interactive=True,
             trust_prompt=cancel,
-        )
+        ),
+        task_group=task_group,
     )
 
     assert staged.project_trust_resolution is not None
@@ -1043,7 +1064,9 @@ async def test_cancelled_destination_staging_leaves_source_session_and_cache_unc
 
 
 @pytest.mark.anyio
-async def test_new_session_trust_cancellation_preserves_active_session(tmp_path: Path) -> None:
+async def test_new_session_trust_cancellation_preserves_active_session(
+    task_group, tmp_path: Path
+) -> None:
     project = tmp_path / "project"
     project.mkdir()
     (project / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
@@ -1074,7 +1097,8 @@ async def test_new_session_trust_cancellation_preserves_active_session(tmp_path:
             project_trust_coordinator=coordinator,
             trust_interactive=True,
             trust_prompt=cancel,
-        )
+        ),
+        task_group=task_group,
     )
     await session.emit_pending_session_start()
     old_id = session.session_id
@@ -1097,7 +1121,7 @@ async def test_new_session_trust_cancellation_preserves_active_session(tmp_path:
 
 @pytest.mark.anyio
 async def test_reload_cancellation_during_shutdown_preserves_snapshot_and_re_resolves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -1119,7 +1143,8 @@ async def test_reload_cancellation_during_shutdown_preserves_snapshot_and_re_res
             project_trust_coordinator=coordinator,
             trust_interactive=True,
             trust_prompt=prompt,
-        )
+        ),
+        task_group=task_group,
     )
     await session.emit_pending_session_start()
     old_runtime = session._extension_runtime
@@ -1127,10 +1152,10 @@ async def test_reload_cancellation_during_shutdown_preserves_snapshot_and_re_res
     (project / "AGENTS.md").write_text("NEW-CONTEXT", encoding="utf-8")
 
     async def cancel_shutdown(_reason: str) -> None:
-        raise asyncio.CancelledError
+        raise await cancellation_error()
 
     monkeypatch.setattr(old_runtime, "emit_session_shutdown", cancel_shutdown)
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(anyio.get_cancelled_exc_class()):
         await session.reload()
 
     assert prompts == 1
@@ -1146,7 +1171,7 @@ async def test_reload_cancellation_during_shutdown_preserves_snapshot_and_re_res
 
 @pytest.mark.anyio
 async def test_reload_cancellation_during_staged_start_preserves_snapshot_and_re_resolves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tau_coding.extensions.runtime import ExtensionRuntime
 
@@ -1170,7 +1195,8 @@ async def test_reload_cancellation_during_staged_start_preserves_snapshot_and_re
             project_trust_coordinator=coordinator,
             trust_interactive=True,
             trust_prompt=prompt,
-        )
+        ),
+        task_group=task_group,
     )
     await session.emit_pending_session_start()
     old_runtime = session._extension_runtime
@@ -1183,11 +1209,11 @@ async def test_reload_cancellation_during_staged_start_preserves_snapshot_and_re
         nonlocal cancelled
         if reason == "reload" and self is not old_runtime and not cancelled:
             cancelled = True
-            raise asyncio.CancelledError
+            raise await cancellation_error()
         await real_start(self, reason)  # type: ignore[arg-type]
 
     monkeypatch.setattr(ExtensionRuntime, "emit_session_start", cancel_staged_start)
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(anyio.get_cancelled_exc_class()):
         await session.reload()
 
     assert prompts == 1
@@ -1202,7 +1228,7 @@ async def test_reload_cancellation_during_staged_start_preserves_snapshot_and_re
 
 @pytest.mark.anyio
 async def test_destination_adoption_cancellation_keeps_source_and_retry_resolves_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tau_coding.extensions.runtime import ExtensionRuntime
 
@@ -1223,7 +1249,8 @@ async def test_destination_adoption_cancellation_keeps_source_and_retry_resolves
             resource_paths=resources,
             project_trust_coordinator=coordinator,
             trust_override="approve",
-        )
+        ),
+        task_group=task_group,
     )
     await active.emit_pending_session_start()
     source_runtime = active._extension_runtime
@@ -1248,17 +1275,17 @@ async def test_destination_adoption_cancellation_keeps_source_and_retry_resolves
             extension_runtime=active._extension_runtime,
         )
 
-    replacement = await CodingSession.load(replacement_config())
+    replacement = await CodingSession.load(replacement_config(), task_group=task_group)
     real_start = ExtensionRuntime.emit_session_start
     cancelled_runtime = replacement._extension_runtime
 
     async def cancel_adoption(self: ExtensionRuntime, reason: str) -> None:
         if self is cancelled_runtime:
-            raise asyncio.CancelledError
+            raise await cancellation_error()
         await real_start(self, reason)  # type: ignore[arg-type]
 
     monkeypatch.setattr(ExtensionRuntime, "emit_session_start", cancel_adoption)
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(anyio.get_cancelled_exc_class()):
         await active._adopt_replacement(replacement, reason="resume")
 
     assert prompts == 1
@@ -1268,7 +1295,7 @@ async def test_destination_adoption_cancellation_keeps_source_and_retry_resolves
     assert destination.resolve() not in coordinator._cache
 
     monkeypatch.setattr(ExtensionRuntime, "emit_session_start", real_start)
-    retry = await CodingSession.load(replacement_config())
+    retry = await CodingSession.load(replacement_config(), task_group=task_group)
     await active._adopt_replacement(retry, reason="resume")
     assert prompts == 2
     assert active.cwd == destination.resolve()

@@ -1,4 +1,3 @@
-import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
@@ -6,10 +5,11 @@ from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
+import anyio
 import pytest
 from PIL import Image
 
-from conftest import isolate_home
+from conftest import isolate_home, wait_for
 from pi_event_helpers import assistant_done, assistant_error, assistant_start
 from tau_agent import (
     AgentMessage,
@@ -71,6 +71,7 @@ from tau_coding import (
 )
 from tau_coding import provider_config as provider_config_module
 from tau_coding import session as coding_session_module
+from tau_coding._tasks import await_task, cancellation_error, start_task, task_done
 from tau_coding.codex_model_store import cached_codex_model_catalog, save_codex_model_catalog
 from tau_coding.events import AgentSettledEvent, QueueUpdateEvent, SessionAgentEndEvent
 from tau_coding.extensions import (
@@ -279,8 +280,8 @@ class RaisingProvider:
 
 class WaitingProvider:
     def __init__(self) -> None:
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
+        self.started = anyio.Event()
+        self.release = anyio.Event()
         self.calls: list[list[AgentMessage]] = []
         self.call_count = 0
 
@@ -314,8 +315,8 @@ class WaitingProvider:
 
 class CancellableWaitingProvider:
     def __init__(self) -> None:
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
+        self.started = anyio.Event()
+        self.release = anyio.Event()
         self.calls: list[list[AgentMessage]] = []
 
     def stream_response(
@@ -337,17 +338,19 @@ class CancellableWaitingProvider:
             while not self.release.is_set():
                 if signal is not None and signal.is_cancelled():
                     return
-                await asyncio.sleep(0)
+                await anyio.sleep(0)
             yield assistant_done(message=AssistantMessage(content="Finished"))
 
         return iterator()
 
 
 @pytest.mark.anyio
-async def test_load_empty_session_defers_transcript_file(tmp_path: Path) -> None:
+async def test_load_empty_session_defers_transcript_file(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
 
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     entries = await storage.read_all()
     assert entries == []
@@ -370,9 +373,11 @@ async def test_load_empty_session_defers_transcript_file(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
-async def test_session_export_defaults_to_cwd(tmp_path: Path) -> None:
+async def test_session_export_defaults_to_cwd(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / ".tau" / "sessions" / "session-1.jsonl")
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
     await storage.append(MessageEntry(id="root", message=UserMessage(content="Export me")))
 
     output_path = await session.export()
@@ -386,9 +391,13 @@ async def test_session_export_defaults_to_cwd(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_session_export_writes_jsonl_to_destination_directory(tmp_path: Path) -> None:
+async def test_session_export_writes_jsonl_to_destination_directory(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / ".tau" / "sessions" / "session-1.jsonl")
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
     await storage.append(MessageEntry(id="root", message=UserMessage(content="Export me")))
 
     output_path = await session.export(Path("exports"), format="jsonl")
@@ -401,7 +410,7 @@ async def test_session_export_writes_jsonl_to_destination_directory(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_prompt_logs_unexpected_agent_call_exception(tmp_path: Path) -> None:
+async def test_prompt_logs_unexpected_agent_call_exception(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     tau_paths = TauPaths(home=tmp_path / "tau-home", agents_home=tmp_path / "agents-home")
     session = await CodingSession.load(
@@ -414,7 +423,8 @@ async def test_prompt_logs_unexpected_agent_call_exception(tmp_path: Path) -> No
             provider_name="fake-provider",
             session_id="session-1",
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     with pytest.raises(RuntimeError, match="provider exploded"):
@@ -436,7 +446,7 @@ async def test_prompt_logs_unexpected_agent_call_exception(tmp_path: Path) -> No
 
 
 @pytest.mark.anyio
-async def test_prompt_logs_error_event_diagnostic_data(tmp_path: Path) -> None:
+async def test_prompt_logs_error_event_diagnostic_data(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     tau_paths = TauPaths(home=tmp_path / "tau-home", agents_home=tmp_path / "agents-home")
     provider = FakeProvider(
@@ -459,7 +469,8 @@ async def test_prompt_logs_error_event_diagnostic_data(tmp_path: Path) -> None:
             provider_name="fake-provider",
             session_id="session-1",
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     await _collect_session_events(session.prompt("Hello"))
@@ -477,7 +488,7 @@ async def test_prompt_logs_error_event_diagnostic_data(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_prompt_logs_safe_provider_stream_error_details(tmp_path: Path) -> None:
+async def test_prompt_logs_safe_provider_stream_error_details(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     tau_paths = TauPaths(home=tmp_path / "tau-home", agents_home=tmp_path / "agents-home")
     error = AssistantMessage(
@@ -513,7 +524,8 @@ async def test_prompt_logs_safe_provider_stream_error_details(tmp_path: Path) ->
             provider_name="openai-codex",
             session_id="session-1",
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     await _collect_session_events(session.prompt("Hello"))
@@ -590,7 +602,9 @@ class _FaultInjectingStorage:
     "phase",
     ["message_before", "message_after", "refresh"],
 )
-async def test_message_persistence_retry_is_idempotent(tmp_path: Path, phase: str) -> None:
+async def test_message_persistence_retry_is_idempotent(
+    task_group, tmp_path: Path, phase: str
+) -> None:
     storage = _FaultInjectingStorage(phase)
     session = await CodingSession.load(
         CodingSessionConfig(
@@ -599,7 +613,8 @@ async def test_message_persistence_retry_is_idempotent(tmp_path: Path, phase: st
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     with pytest.raises(OSError, match="simulated"):
@@ -616,7 +631,8 @@ async def test_message_persistence_retry_is_idempotent(tmp_path: Path, phase: st
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
     _assert_messages(restored.messages, [UserMessage(content="go")])
 
@@ -624,7 +640,7 @@ async def test_message_persistence_retry_is_idempotent(tmp_path: Path, phase: st
 @pytest.mark.anyio
 @pytest.mark.parametrize("queue_method", ["queue_steering_message", "queue_follow_up_message"])
 async def test_queued_custom_messages_persist_as_first_class_entries(
-    tmp_path: Path, queue_method: str
+    task_group, tmp_path: Path, queue_method: str
 ) -> None:
     provider = FakeProvider(
         [
@@ -640,7 +656,8 @@ async def test_queued_custom_messages_persist_as_first_class_entries(
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
     queue = getattr(session, queue_method)
     queue("extension context", custom_type="extension:queued", details={"job": 1})
@@ -658,7 +675,7 @@ async def test_queued_custom_messages_persist_as_first_class_entries(
 
 
 @pytest.mark.anyio
-async def test_custom_message_persistence_retry_is_idempotent(tmp_path: Path) -> None:
+async def test_custom_message_persistence_retry_is_idempotent(task_group, tmp_path: Path) -> None:
     storage = _FaultInjectingStorage("custom_message_after")
     session = await CodingSession.load(
         CodingSessionConfig(
@@ -667,7 +684,8 @@ async def test_custom_message_persistence_retry_is_idempotent(tmp_path: Path) ->
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     with pytest.raises(OSError, match="simulated custom_message_after failure"):
@@ -693,7 +711,7 @@ async def test_custom_message_persistence_retry_is_idempotent(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_next_prompt_flushes_a_repair_that_failed_twice(tmp_path: Path) -> None:
+async def test_next_prompt_flushes_a_repair_that_failed_twice(task_group, tmp_path: Path) -> None:
     storage = _FaultInjectingStorage("message_twice")
     provider = FakeProvider(
         [[assistant_start(), assistant_done(AssistantMessage(content="Recovered."))]]
@@ -705,7 +723,8 @@ async def test_next_prompt_flushes_a_repair_that_failed_twice(tmp_path: Path) ->
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     with pytest.raises(OSError, match="simulated message_twice failure"):
@@ -721,7 +740,7 @@ async def test_next_prompt_flushes_a_repair_that_failed_twice(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_clean_persist_reads_storage_once_per_message(tmp_path: Path) -> None:
+async def test_clean_persist_reads_storage_once_per_message(task_group, tmp_path: Path) -> None:
     storage = _CountingStorage()
     session = await CodingSession.load(
         CodingSessionConfig(
@@ -732,7 +751,8 @@ async def test_clean_persist_reads_storage_once_per_message(tmp_path: Path) -> N
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     reads_before = storage.reads
@@ -746,7 +766,7 @@ async def test_clean_persist_reads_storage_once_per_message(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
-async def test_reconcile_persistence_failure_is_logged(tmp_path: Path) -> None:
+async def test_reconcile_persistence_failure_is_logged(task_group, tmp_path: Path) -> None:
     storage = _FaultInjectingStorage("message_always")
     session = await CodingSession.load(
         CodingSessionConfig(
@@ -755,7 +775,8 @@ async def test_reconcile_persistence_failure_is_logged(tmp_path: Path) -> None:
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     with pytest.raises(OSError, match="simulated message_always failure"):
@@ -770,7 +791,7 @@ async def test_reconcile_persistence_failure_is_logged(tmp_path: Path) -> None:
     assert diagnostics[-1]["exception"]["message"] == "simulated message_always failure"
 
 
-def _hang_tool(tool_started: asyncio.Event, release: asyncio.Event) -> AgentTool:
+def _hang_tool(tool_started: anyio.Event, release: anyio.Event) -> AgentTool:
     async def hang(
         tool_call_id: object,
         arguments: object,
@@ -792,6 +813,7 @@ def _hang_tool(tool_started: asyncio.Event, release: asyncio.Event) -> AgentTool
 
 @pytest.mark.anyio
 async def test_cancelled_prompt_teardown_persists_interrupted_tool_result(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -799,8 +821,8 @@ async def test_cancelled_prompt_teardown_persists_interrupted_tool_result(
     # interrupted tool result never reached the session file, leaving a
     # dangling tool_use that providers reject with a 400 on later replays.
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    tool_started = asyncio.Event()
-    release = asyncio.Event()
+    tool_started = anyio.Event()
+    release = anyio.Event()
     tool_call = ToolCall(id="call-1", name="hang", arguments={})
     provider = FakeProvider(
         [
@@ -827,7 +849,8 @@ async def test_cancelled_prompt_teardown_persists_interrupted_tool_result(
             storage=storage,
             cwd=tmp_path,
             tools=[_hang_tool(tool_started, release)],
-        )
+        ),
+        task_group=task_group,
     )
     extension_events = _record_extension_events(session, monkeypatch)
 
@@ -835,14 +858,14 @@ async def test_cancelled_prompt_teardown_persists_interrupted_tool_result(
         async for _event in session.prompt("go"):
             pass
 
-    task = asyncio.create_task(consume())
-    await asyncio.wait_for(tool_started.wait(), timeout=5)
+    task = start_task(task_group, consume())
+    await wait_for(tool_started.wait(), timeout=5)
     # Mirror the TUI interrupt: cancel the session, then the worker, with no
     # await in between.
     session.cancel()
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await await_task(task)
 
     settled = [event for event in extension_events if isinstance(event, AgentSettledEvent)]
     interrupted_result_index = next(
@@ -885,6 +908,7 @@ async def test_cancelled_prompt_teardown_persists_interrupted_tool_result(
 
 @pytest.mark.anyio
 async def test_completed_prompt_dispatches_and_yields_same_agent_settled_event(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -897,7 +921,8 @@ async def test_completed_prompt_dispatches_and_yields_same_agent_settled_event(
         ]
     )
     session = await CodingSession.load(
-        _config(tmp_path, provider, JsonlSessionStorage(tmp_path / "session.jsonl"))
+        _config(tmp_path, provider, JsonlSessionStorage(tmp_path / "session.jsonl")),
+        task_group=task_group,
     )
     extension_events = _record_extension_events(session, monkeypatch)
 
@@ -916,6 +941,7 @@ async def test_completed_prompt_dispatches_and_yields_same_agent_settled_event(
 
 @pytest.mark.anyio
 async def test_cancellation_during_settled_dispatch_does_not_redispatch(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -928,7 +954,8 @@ async def test_cancellation_during_settled_dispatch_does_not_redispatch(
         ]
     )
     session = await CodingSession.load(
-        _config(tmp_path, provider, JsonlSessionStorage(tmp_path / "session.jsonl"))
+        _config(tmp_path, provider, JsonlSessionStorage(tmp_path / "session.jsonl")),
+        task_group=task_group,
     )
     extension_events: list[object] = []
     emit_event = session.extension_runtime.emit_event
@@ -936,12 +963,12 @@ async def test_cancellation_during_settled_dispatch_does_not_redispatch(
     async def cancel_during_settled(event: object) -> None:
         extension_events.append(event)
         if isinstance(event, AgentSettledEvent):
-            raise asyncio.CancelledError
+            raise await cancellation_error()
         await emit_event(event)
 
     monkeypatch.setattr(session.extension_runtime, "emit_event", cancel_during_settled)
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(anyio.get_cancelled_exc_class()):
         await _collect_session_events(session.prompt("go"))
 
     assert sum(isinstance(event, AgentSettledEvent) for event in extension_events) == 1
@@ -950,12 +977,14 @@ async def test_cancellation_during_settled_dispatch_does_not_redispatch(
 
 @pytest.mark.anyio
 async def test_cancelled_continue_dispatches_agent_settled_after_teardown(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     provider = CancellableWaitingProvider()
     session = await CodingSession.load(
-        _config(tmp_path, provider, JsonlSessionStorage(tmp_path / "session.jsonl"))
+        _config(tmp_path, provider, JsonlSessionStorage(tmp_path / "session.jsonl")),
+        task_group=task_group,
     )
     extension_events: list[object] = []
     running_when_settled: list[bool] = []
@@ -973,12 +1002,12 @@ async def test_cancelled_continue_dispatches_agent_settled_after_teardown(
         async for _event in session.continue_():
             pass
 
-    task = asyncio.create_task(consume())
-    await asyncio.wait_for(provider.started.wait(), timeout=5)
+    task = start_task(task_group, consume())
+    await wait_for(provider.started.wait(), timeout=5)
     session.cancel()
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await await_task(task)
 
     assert sum(isinstance(event, AgentSettledEvent) for event in extension_events) == 1
     assert isinstance(extension_events[-1], AgentSettledEvent)
@@ -987,11 +1016,13 @@ async def test_cancelled_continue_dispatches_agent_settled_after_teardown(
 
 @pytest.mark.anyio
 async def test_handled_input_does_not_dispatch_agent_settled(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     session = await CodingSession.load(
-        _config(tmp_path, FakeProvider([]), JsonlSessionStorage(tmp_path / "session.jsonl"))
+        _config(tmp_path, FakeProvider([]), JsonlSessionStorage(tmp_path / "session.jsonl")),
+        task_group=task_group,
     )
     extension_events = _record_extension_events(session, monkeypatch)
 
@@ -1010,6 +1041,7 @@ async def test_handled_input_does_not_dispatch_agent_settled(
 
 @pytest.mark.anyio
 async def test_load_persists_repair_for_session_with_interrupted_tail_tool_call(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -1038,7 +1070,8 @@ async def test_load_persists_repair_for_session_with_interrupted_tail_tool_call(
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     expected_repair = ToolResultMessage(
@@ -1070,7 +1103,9 @@ async def test_load_persists_repair_for_session_with_interrupted_tail_tool_call(
 
 
 @pytest.mark.anyio
-async def test_load_persists_branch_without_orphaned_tool_result(tmp_path: Path) -> None:
+async def test_load_persists_branch_without_orphaned_tool_result(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     user_entry = MessageEntry(message=UserMessage(content="what remains?"))
     await storage.append(user_entry)
@@ -1116,7 +1151,8 @@ async def test_load_persists_branch_without_orphaned_tool_result(tmp_path: Path)
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     _assert_messages(
@@ -1151,7 +1187,8 @@ async def test_load_persists_branch_without_orphaned_tool_result(tmp_path: Path)
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
     _assert_messages(restored.messages, session.messages)
     assert restored.state.labels_by_id == {user_entry.id: "before repair"}
@@ -1166,6 +1203,7 @@ async def test_load_persists_branch_without_orphaned_tool_result(tmp_path: Path)
 
 @pytest.mark.anyio
 async def test_load_persists_repair_for_historical_interrupted_tool_call(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -1192,7 +1230,8 @@ async def test_load_persists_repair_for_historical_interrupted_tool_call(
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     expected_repair = ToolResultMessage(
@@ -1229,13 +1268,16 @@ async def test_load_persists_repair_for_historical_interrupted_tool_call(
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
     assert restored.messages == session.messages
 
 
 @pytest.mark.anyio
-async def test_prompt_persists_user_and_assistant_entries_without_leaves(tmp_path: Path) -> None:
+async def test_prompt_persists_user_and_assistant_entries_without_leaves(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = FakeProvider(
         [
@@ -1245,7 +1287,7 @@ async def test_prompt_persists_user_and_assistant_entries_without_leaves(tmp_pat
             ]
         ]
     )
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
 
     _events = await _collect_session_events(session.prompt("Hello"))
 
@@ -1283,9 +1325,11 @@ async def test_prompt_persists_user_and_assistant_entries_without_leaves(tmp_pat
 
 
 @pytest.mark.anyio
-async def test_terminal_command_can_persist_output_to_context(tmp_path: Path) -> None:
+async def test_terminal_command_can_persist_output_to_context(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     result = await session.run_terminal_command("printf hello", add_to_context=True)
 
@@ -1301,9 +1345,11 @@ async def test_terminal_command_can_persist_output_to_context(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_terminal_command_can_run_without_context(tmp_path: Path) -> None:
+async def test_terminal_command_can_run_without_context(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     result = await session.run_terminal_command("printf hidden", add_to_context=False)
 
@@ -1314,7 +1360,9 @@ async def test_terminal_command_can_run_without_context(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_host_terminal_tool_is_shared_with_agent_and_context(tmp_path: Path) -> None:
+async def test_host_terminal_tool_is_shared_with_agent_and_context(
+    task_group, tmp_path: Path
+) -> None:
     commands = []
 
     async def execute(tool_call_id, arguments, signal=None, on_update=None):
@@ -1330,7 +1378,7 @@ async def test_host_terminal_tool_is_shared_with_agent_and_context(tmp_path: Pat
     )
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     config = replace(_config(tmp_path, FakeProvider([]), storage), terminal_tool=tool)
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     try:
         assert session.terminal_tool_name == "anyshell"
         assert {entry.name for entry in session.tools} == {"read", "write", "edit", "anyshell"}
@@ -1356,7 +1404,9 @@ requires_posix_shell = pytest.mark.skipif(
 
 @requires_posix_shell
 @pytest.mark.anyio
-async def test_terminal_command_uses_configured_shell_command_prefix(tmp_path: Path) -> None:
+async def test_terminal_command_uses_configured_shell_command_prefix(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     session = await CodingSession.load(
         CodingSessionConfig(
@@ -1366,7 +1416,8 @@ async def test_terminal_command_uses_configured_shell_command_prefix(tmp_path: P
             storage=storage,
             cwd=tmp_path,
             shell_command_prefix="shopt -s expand_aliases\nalias greet='printf terminal-alias'",
-        )
+        ),
+        task_group=task_group,
     )
 
     result = await session.run_terminal_command("greet", add_to_context=False)
@@ -1377,7 +1428,9 @@ async def test_terminal_command_uses_configured_shell_command_prefix(tmp_path: P
 
 @requires_posix_shell
 @pytest.mark.anyio
-async def test_agent_bash_tool_uses_configured_shell_command_prefix(tmp_path: Path) -> None:
+async def test_agent_bash_tool_uses_configured_shell_command_prefix(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     session = await CodingSession.load(
         CodingSessionConfig(
@@ -1387,7 +1440,8 @@ async def test_agent_bash_tool_uses_configured_shell_command_prefix(tmp_path: Pa
             storage=storage,
             cwd=tmp_path,
             shell_command_prefix="shopt -s expand_aliases\nalias greet='printf agent-alias'",
-        )
+        ),
+        task_group=task_group,
     )
     bash_tool = next(tool for tool in session.tools if tool.name == "bash")
 
@@ -1412,17 +1466,17 @@ def test_parse_terminal_command_prefixes() -> None:
 
 
 @pytest.mark.anyio
-async def test_prompt_queues_steering_while_session_is_running(tmp_path: Path) -> None:
+async def test_prompt_queues_steering_while_session_is_running(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = WaitingProvider()
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
     run_events: list[object] = []
 
     async def run_prompt() -> None:
         async for event in session.prompt("Hello"):
             run_events.append(event)
 
-    task = asyncio.create_task(run_prompt())
+    task = start_task(task_group, run_prompt())
     await provider.started.wait()
 
     with pytest.raises(RuntimeError, match="already running"):
@@ -1434,7 +1488,7 @@ async def test_prompt_queues_steering_while_session_is_running(tmp_path: Path) -
     entries_before_release = await storage.read_all()
 
     provider.release.set()
-    await task
+    await await_task(task)
 
     assert queue_events == [QueueUpdateEvent(steering=("Queued steering",))]
     before_release_messages = [
@@ -1462,17 +1516,18 @@ async def test_prompt_queues_steering_while_session_is_running(tmp_path: Path) -
 
 @pytest.mark.anyio
 async def test_tree_can_branch_from_first_user_message_before_assistant_response(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = CancellableWaitingProvider()
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
 
     async def run_prompt() -> None:
         async for _event in session.prompt("Start here"):
             pass
 
-    task = asyncio.create_task(run_prompt())
+    task = start_task(task_group, run_prompt())
     await provider.started.wait()
 
     choices = await session.tree_choices()
@@ -1480,7 +1535,7 @@ async def test_tree_can_branch_from_first_user_message_before_assistant_response
         await session.branch_to_entry(choices[0].entry_id)
 
     session.cancel()
-    await task
+    await await_task(task)
     result = await session.branch_to_entry(choices[0].entry_id)
     entries = await storage.read_all()
     message_entries = [entry for entry in entries if entry.type == "message"]
@@ -1499,6 +1554,7 @@ async def test_tree_can_branch_from_first_user_message_before_assistant_response
 
 @pytest.mark.anyio
 async def test_tree_choices_label_structured_tool_calls_without_exposing_thinking(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -1514,7 +1570,9 @@ async def test_tree_choices_label_structured_tool_calls_without_exposing_thinkin
     )
     await storage.append(entry)
     await storage.append(LeafEntry(entry_id=entry.id))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     choices = await session.tree_choices()
 
@@ -1525,12 +1583,15 @@ async def test_tree_choices_label_structured_tool_calls_without_exposing_thinkin
 
 @pytest.mark.anyio
 async def test_set_label_validates_target_and_tree_choices_resolve_changes(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     target = MessageEntry(id="target", message=UserMessage(content="Remember this"))
     await storage.append(target)
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     with pytest.raises(ValueError, match="Unknown session entry: missing"):
         await session.set_label("missing", "nope")
@@ -1552,6 +1613,7 @@ async def test_set_label_validates_target_and_tree_choices_resolve_changes(
 
 @pytest.mark.anyio
 async def test_tree_choices_handles_deep_session_without_recursion_error(
+    task_group,
     tmp_path: Path,
 ) -> None:
     # A long conversation is a deep root-to-leaf chain of entries. Building the
@@ -1569,7 +1631,9 @@ async def test_tree_choices_handles_deep_session_without_recursion_error(
         await storage.append(entry)
         parent_id = entry.id
     await storage.append(LeafEntry(parent_id=parent_id, entry_id=parent_id))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     choices = await session.tree_choices()
 
@@ -1610,7 +1674,7 @@ def test_ordered_tree_entries_terminates_on_parent_cycle() -> None:
 
 
 @pytest.mark.anyio
-async def test_branch_to_entry_repairs_orphaned_tool_result(tmp_path: Path) -> None:
+async def test_branch_to_entry_repairs_orphaned_tool_result(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     root = MessageEntry(id="root", message=UserMessage(content="start"))
     orphan = MessageEntry(
@@ -1643,7 +1707,8 @@ async def test_branch_to_entry_repairs_orphaned_tool_result(tmp_path: Path) -> N
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     result = await session.branch_to_entry(answer.id)
@@ -1662,7 +1727,7 @@ async def test_branch_to_entry_repairs_orphaned_tool_result(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
-async def test_tree_branching_preserves_active_model(tmp_path: Path) -> None:
+async def test_tree_branching_preserves_active_model(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     await storage.append(MessageEntry(id="first", message=UserMessage(content="Earlier")))
     await storage.append(ModelChangeEntry(id="historical-model", parent_id="first", model="old"))
@@ -1682,7 +1747,9 @@ async def test_tree_branching_preserves_active_model(tmp_path: Path) -> None:
         )
     )
     await storage.append(LeafEntry(entry_id="latest"))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     result = await session.branch_to_entry("assistant")
 
@@ -1700,10 +1767,12 @@ async def test_tree_branching_preserves_active_model(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_context_usage_is_cached_until_session_context_changes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
     calls = 0
     original_estimate = coding_session_module.estimate_context_usage
 
@@ -1723,6 +1792,7 @@ async def test_context_usage_is_cached_until_session_context_changes(
 
 @pytest.mark.anyio
 async def test_context_usage_recalculates_after_prompt_and_compaction(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1742,7 +1812,7 @@ async def test_context_usage_recalculates_after_prompt_and_compaction(
             ],
         ]
     )
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
     initial_usage = session.context_usage
 
     _events = await _collect_session_events(session.prompt("Explain context accounting."))
@@ -1762,16 +1832,22 @@ async def test_context_usage_recalculates_after_prompt_and_compaction(
 
 
 @pytest.mark.anyio
-async def test_session_persists_and_replays_thinking_level_changes(tmp_path: Path) -> None:
+async def test_session_persists_and_replays_thinking_level_changes(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     message = await session.set_thinking_level("high")
     entries = await storage.read_all()
     thinking_entries = [entry for entry in entries if entry.type == "thinking_level_change"]
     leaves = [entry for entry in entries if entry.type == "leaf"]
 
-    restored = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    restored = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     assert message == "Thinking mode: high"
     assert session.thinking_level == "high"
@@ -1784,9 +1860,11 @@ async def test_session_persists_and_replays_thinking_level_changes(tmp_path: Pat
 
 
 @pytest.mark.anyio
-async def test_session_cycles_thinking_level(tmp_path: Path) -> None:
+async def test_session_cycles_thinking_level(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     message = await session.cycle_thinking_level()
 
@@ -1796,7 +1874,7 @@ async def test_session_cycles_thinking_level(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_session_updates_read_image_behavior_when_model_changes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     provider_config = OpenAICompatibleProviderConfig(
@@ -1817,7 +1895,8 @@ async def test_session_updates_read_image_behavior_when_model_changes(
             cwd=tmp_path,
             provider_name="openai",
             provider_settings=ProviderSettings(providers=(provider_config,)),
-        )
+        ),
+        task_group=task_group,
     )
     output = BytesIO()
     Image.new("RGB", (8, 6), "navy").save(output, format="PNG")
@@ -1837,7 +1916,7 @@ async def test_session_updates_read_image_behavior_when_model_changes(
 
 @pytest.mark.anyio
 async def test_session_uses_active_model_thinking_capabilities(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     provider_config = OpenAICompatibleProviderConfig(
@@ -1858,7 +1937,8 @@ async def test_session_uses_active_model_thinking_capabilities(
             cwd=tmp_path,
             provider_name="openai",
             provider_settings=ProviderSettings(providers=(provider_config,)),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.available_thinking_levels == ("off", "low", "high")
@@ -1885,6 +1965,7 @@ async def test_session_uses_active_model_thinking_capabilities(
 
 @pytest.mark.anyio
 async def test_session_reports_dynamic_model_thinking_controls_separately_from_output(
+    task_group,
     tmp_path: Path,
 ) -> None:
     session = await CodingSession.load(
@@ -1896,7 +1977,8 @@ async def test_session_reports_dynamic_model_thinking_controls_separately_from_o
             cwd=tmp_path,
             provider_name="local",
             provider_settings=ProviderSettings(),
-        )
+        ),
+        task_group=task_group,
     )
     runtime = session.extension_runtime
     runtime.provider_registry.register(
@@ -1931,7 +2013,9 @@ async def test_session_reports_dynamic_model_thinking_controls_separately_from_o
 
 
 @pytest.mark.anyio
-async def test_session_persists_thinking_preference_for_new_sessions(tmp_path: Path) -> None:
+async def test_session_persists_thinking_preference_for_new_sessions(
+    task_group, tmp_path: Path
+) -> None:
     tau_paths = TauPaths(home=tmp_path / ".tau")
     provider_config = OpenAICodexProviderConfig(
         thinking_levels=("off", "minimal", "low", "medium", "high", "xhigh"),
@@ -1954,7 +2038,8 @@ async def test_session_persists_thinking_preference_for_new_sessions(tmp_path: P
             provider_name="openai-codex",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.thinking_level == "medium"
@@ -1973,7 +2058,8 @@ async def test_session_persists_thinking_preference_for_new_sessions(tmp_path: P
             provider_name="openai-codex",
             provider_settings=saved,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert new_session.thinking_level == "low"
@@ -1981,6 +2067,7 @@ async def test_session_persists_thinking_preference_for_new_sessions(tmp_path: P
 
 @pytest.mark.anyio
 async def test_resumed_session_history_overrides_saved_thinking_preference(
+    task_group,
     tmp_path: Path,
 ) -> None:
     provider_config = OpenAICompatibleProviderConfig(
@@ -2013,7 +2100,8 @@ async def test_resumed_session_history_overrides_saved_thinking_preference(
             cwd=tmp_path,
             provider_name="openai",
             provider_settings=ProviderSettings(providers=(provider_config,)),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.thinking_level == "high"
@@ -2021,6 +2109,7 @@ async def test_resumed_session_history_overrides_saved_thinking_preference(
 
 @pytest.mark.anyio
 async def test_session_uses_codex_subscription_thinking_capabilities(
+    task_group,
     tmp_path: Path,
 ) -> None:
     provider_config = OpenAICodexProviderConfig(
@@ -2038,7 +2127,8 @@ async def test_session_uses_codex_subscription_thinking_capabilities(
             cwd=tmp_path,
             provider_name="openai-codex",
             provider_settings=ProviderSettings(providers=(provider_config,)),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.available_thinking_levels == (
@@ -2055,6 +2145,7 @@ async def test_session_uses_codex_subscription_thinking_capabilities(
 
 @pytest.mark.anyio
 async def test_session_refreshes_runtime_provider_for_thinking_level(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2091,7 +2182,8 @@ async def test_session_refreshes_runtime_provider_for_thinking_level(
             provider_settings=ProviderSettings(providers=(provider_config,)),
             runtime_provider_config=provider_config,
             thinking_level="high",
-        )
+        ),
+        task_group=task_group,
     )
 
     assert created == [("reasoner", "high")]
@@ -2104,7 +2196,7 @@ async def test_session_refreshes_runtime_provider_for_thinking_level(
 
 
 @pytest.mark.anyio
-async def test_load_restores_existing_transcript(tmp_path: Path) -> None:
+async def test_load_restores_existing_transcript(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     user_entry = MessageEntry(id="user", message=UserMessage(content="Earlier"))
     assistant_entry = MessageEntry(
@@ -2115,7 +2207,9 @@ async def test_load_restores_existing_transcript(tmp_path: Path) -> None:
     await storage.append(user_entry)
     await storage.append(assistant_entry)
 
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     _assert_messages(
         session.messages,
@@ -2127,7 +2221,9 @@ async def test_load_restores_existing_transcript(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_load_detaches_missing_root_parent_from_imported_branch(tmp_path: Path) -> None:
+async def test_load_detaches_missing_root_parent_from_imported_branch(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     root = MessageEntry(
         id="root",
@@ -2143,7 +2239,9 @@ async def test_load_detaches_missing_root_parent_from_imported_branch(tmp_path: 
     await storage.append(assistant)
     await storage.append(LeafEntry(entry_id="assistant"))
 
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     _assert_messages(
         session.messages,
@@ -2157,6 +2255,7 @@ async def test_load_detaches_missing_root_parent_from_imported_branch(tmp_path: 
 
 @pytest.mark.anyio
 async def test_tree_branching_detaches_missing_root_parent_from_imported_branch(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -2174,7 +2273,9 @@ async def test_tree_branching_detaches_missing_root_parent_from_imported_branch(
     await storage.append(assistant)
     await storage.append(LeafEntry(parent_id="assistant", entry_id="assistant"))
 
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
     choices = await session.tree_choices()
     result = await session.branch_to_entry("root")
 
@@ -2187,15 +2288,19 @@ async def test_tree_branching_detaches_missing_root_parent_from_imported_branch(
 
 
 @pytest.mark.anyio
-async def test_load_restores_explicit_empty_leaf_branch(tmp_path: Path) -> None:
+async def test_load_restores_explicit_empty_leaf_branch(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     root = MessageEntry(id="root", message=UserMessage(content="Root"))
     await storage.append(root)
     await storage.append(LeafEntry(entry_id="root"))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     result = await session.branch_to_entry("root")
-    reloaded = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    reloaded = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     assert result == SessionTreeBranchResult(
         message="Branched session before root.",
@@ -2208,7 +2313,7 @@ async def test_load_restores_explicit_empty_leaf_branch(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_load_restores_active_leaf_branch(tmp_path: Path) -> None:
+async def test_load_restores_active_leaf_branch(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     root = MessageEntry(id="root", message=UserMessage(content="Root"))
     left = MessageEntry(
@@ -2227,7 +2332,9 @@ async def test_load_restores_active_leaf_branch(tmp_path: Path) -> None:
     # A stale historical pointer is ignored; file order selects `right`.
     await storage.append(LeafEntry(entry_id="left"))
 
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     _assert_messages(
         session.messages,
@@ -2240,7 +2347,9 @@ async def test_load_restores_active_leaf_branch(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_session_tree_choices_indent_only_diverged_branches(tmp_path: Path) -> None:
+async def test_session_tree_choices_indent_only_diverged_branches(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     root = MessageEntry(id="root", message=UserMessage(content="Root"))
     main = MessageEntry(id="main", parent_id="root", message=AssistantMessage(content="Main"))
@@ -2271,7 +2380,9 @@ async def test_session_tree_choices_indent_only_diverged_branches(tmp_path: Path
     await storage.append(main_child)
     await storage.append(second_branch)
     await storage.append(LeafEntry(entry_id="second-branch"))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     choices = await session.tree_choices()
 
@@ -2287,6 +2398,7 @@ async def test_session_tree_choices_indent_only_diverged_branches(tmp_path: Path
 
 @pytest.mark.anyio
 async def test_session_branches_to_previous_entry_without_destroying_history(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -2297,7 +2409,9 @@ async def test_session_branches_to_previous_entry_without_destroying_history(
     await storage.append(left)
     await storage.append(right)
     await storage.append(LeafEntry(entry_id="right"))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     result = await session.branch_to_entry("left")
 
@@ -2314,6 +2428,7 @@ async def test_session_branches_to_previous_entry_without_destroying_history(
 
 @pytest.mark.anyio
 async def test_persist_after_branch_keeps_state_on_active_branch(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2348,7 +2463,7 @@ async def test_persist_after_branch_keeps_state_on_active_branch(
     await storage.append(abandoned)
     await storage.append(abandoned_answer)
     await storage.append(LeafEntry(entry_id="abandoned-answer"))
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
 
     await session.branch_to_entry("answer")
     _events = await _collect_session_events(session.prompt("New follow-up"))
@@ -2364,7 +2479,9 @@ async def test_persist_after_branch_keeps_state_on_active_branch(
     )
     assert "abandoned" not in session.state.context_entry_ids
     assert "abandoned-answer" not in session.state.context_entry_ids
-    reloaded = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    reloaded = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
     assert reloaded.messages == session.messages
     assert reloaded.state.active_leaf_id == session.state.active_leaf_id
     assert len([entry for entry in await storage.read_all() if entry.type == "leaf"]) == 1
@@ -2380,6 +2497,7 @@ async def test_persist_after_branch_keeps_state_on_active_branch(
 
 @pytest.mark.anyio
 async def test_session_branches_to_before_selected_user_message_with_prefill(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -2398,7 +2516,9 @@ async def test_session_branches_to_before_selected_user_message_with_prefill(
     await storage.append(assistant)
     await storage.append(followup)
     await storage.append(LeafEntry(entry_id="followup"))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     result = await session.branch_to_entry("followup")
 
@@ -2420,7 +2540,7 @@ async def test_session_branches_to_before_selected_user_message_with_prefill(
 
 
 @pytest.mark.anyio
-async def test_session_branch_preserves_active_model(tmp_path: Path) -> None:
+async def test_session_branch_preserves_active_model(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     first_model = ModelChangeEntry(id="model-a", model="first-model")
     left = MessageEntry(
@@ -2443,7 +2563,9 @@ async def test_session_branch_preserves_active_model(tmp_path: Path) -> None:
     await storage.append(second_model)
     await storage.append(right)
     await storage.append(LeafEntry(entry_id="right"))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     assert session.model == "second-model"
 
@@ -2455,6 +2577,7 @@ async def test_session_branch_preserves_active_model(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_session_branch_with_summary_keeps_pre_branch_model_and_messages(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -2479,7 +2602,9 @@ async def test_session_branch_with_summary_keeps_pre_branch_model_and_messages(
     await storage.append(second_model)
     await storage.append(right)
     await storage.append(LeafEntry(entry_id="right"))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     assert session.model == "second-model"
 
@@ -2495,7 +2620,7 @@ async def test_session_branch_with_summary_keeps_pre_branch_model_and_messages(
 
 
 @pytest.mark.anyio
-async def test_session_branch_with_summary_rebuilds_context(tmp_path: Path) -> None:
+async def test_session_branch_with_summary_rebuilds_context(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = FakeProvider(
         [
@@ -2524,7 +2649,7 @@ async def test_session_branch_with_summary_rebuilds_context(tmp_path: Path) -> N
     await storage.append(left)
     await storage.append(right)
     await storage.append(LeafEntry(entry_id="right"))
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
 
     result = await session.branch_to_entry("root", summarize=True)
     entries = await storage.read_all()
@@ -2557,7 +2682,9 @@ async def test_session_branch_with_summary_rebuilds_context(tmp_path: Path) -> N
 
 
 @pytest.mark.anyio
-async def test_session_branch_with_summary_accepts_custom_instructions(tmp_path: Path) -> None:
+async def test_session_branch_with_summary_accepts_custom_instructions(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = FakeProvider(
         [
@@ -2578,7 +2705,7 @@ async def test_session_branch_with_summary_accepts_custom_instructions(tmp_path:
     await storage.append(left)
     await storage.append(right)
     await storage.append(LeafEntry(entry_id="right"))
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
 
     await session.branch_to_entry(
         "root",
@@ -2592,7 +2719,9 @@ async def test_session_branch_with_summary_accepts_custom_instructions(tmp_path:
 
 
 @pytest.mark.anyio
-async def test_session_branch_with_summary_tracks_file_operations(tmp_path: Path) -> None:
+async def test_session_branch_with_summary_tracks_file_operations(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = FakeProvider(
         [
@@ -2613,7 +2742,7 @@ async def test_session_branch_with_summary_tracks_file_operations(tmp_path: Path
     await storage.append(root)
     await storage.append(assistant)
     await storage.append(LeafEntry(entry_id="assistant"))
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
 
     await session.branch_to_entry("root", summarize=True)
     entries = await storage.read_all()
@@ -2626,6 +2755,7 @@ async def test_session_branch_with_summary_tracks_file_operations(tmp_path: Path
 
 @pytest.mark.anyio
 async def test_session_branch_with_summary_falls_back_when_model_summary_is_unavailable(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -2640,7 +2770,9 @@ async def test_session_branch_with_summary_falls_back_when_model_summary_is_unav
     await storage.append(left)
     await storage.append(right)
     await storage.append(LeafEntry(entry_id="right"))
-    session = await CodingSession.load(_config(tmp_path, FakeProvider([]), storage))
+    session = await CodingSession.load(
+        _config(tmp_path, FakeProvider([]), storage), task_group=task_group
+    )
 
     result = await session.branch_to_entry("root", summarize=True)
     entries = await storage.read_all()
@@ -2657,7 +2789,7 @@ async def test_session_branch_with_summary_falls_back_when_model_summary_is_unav
 
 
 @pytest.mark.anyio
-async def test_continue_persists_only_new_messages(tmp_path: Path) -> None:
+async def test_continue_persists_only_new_messages(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     await storage.append(MessageEntry(id="user", message=UserMessage(content="Continue me")))
     provider = FakeProvider(
@@ -2668,7 +2800,7 @@ async def test_continue_persists_only_new_messages(tmp_path: Path) -> None:
             ]
         ]
     )
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
 
     _events = await _collect_session_events(session.continue_())
 
@@ -2684,7 +2816,7 @@ async def test_continue_persists_only_new_messages(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_tool_results_are_persisted(tmp_path: Path) -> None:
+async def test_tool_results_are_persisted(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     tool_call = ToolCall(id="call-1", name="missing", arguments={})
     provider = FakeProvider(
@@ -2702,7 +2834,7 @@ async def test_tool_results_are_persisted(tmp_path: Path) -> None:
             ],
         ]
     )
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
 
     _events = await _collect_session_events(session.prompt("Use a tool"))
 
@@ -2711,7 +2843,7 @@ async def test_tool_results_are_persisted(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_session_preserves_explicit_empty_system_prompt(tmp_path: Path) -> None:
+async def test_session_preserves_explicit_empty_system_prompt(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = FakeProvider(
         [
@@ -2728,7 +2860,7 @@ async def test_session_preserves_explicit_empty_system_prompt(tmp_path: Path) ->
         storage=storage,
         cwd=tmp_path,
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     _events = await _collect_session_events(session.prompt("Hello"))
 
@@ -2736,7 +2868,9 @@ async def test_session_preserves_explicit_empty_system_prompt(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_session_builds_system_prompt_when_system_is_omitted(tmp_path: Path) -> None:
+async def test_session_builds_system_prompt_when_system_is_omitted(
+    task_group, tmp_path: Path
+) -> None:
     resource_root = tmp_path / "resources"
     skills_dir = resource_root / "skills"
     skills_dir.mkdir(parents=True)
@@ -2763,7 +2897,7 @@ async def test_session_builds_system_prompt_when_system_is_omitted(tmp_path: Pat
         trust_default="always",
         resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     _events = await _collect_session_events(session.prompt("Hello"))
 
@@ -2776,7 +2910,9 @@ async def test_session_builds_system_prompt_when_system_is_omitted(tmp_path: Pat
 
 
 @pytest.mark.anyio
-async def test_session_touches_session_manager_after_persisting_messages(tmp_path: Path) -> None:
+async def test_session_touches_session_manager_after_persisting_messages(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake")
@@ -2802,7 +2938,7 @@ async def test_session_touches_session_manager_after_persisting_messages(tmp_pat
         session_manager=manager,
         resource_paths=TauResourcePaths(root=tmp_path / "resources", agents_root=None),
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     _events = await _collect_session_events(session.prompt("Hello"))
 
@@ -2812,7 +2948,7 @@ async def test_session_touches_session_manager_after_persisting_messages(tmp_pat
 
 
 @pytest.mark.anyio
-async def test_session_auto_names_first_unnamed_managed_session(tmp_path: Path) -> None:
+async def test_session_auto_names_first_unnamed_managed_session(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake")
@@ -2837,7 +2973,8 @@ async def test_session_auto_names_first_unnamed_managed_session(tmp_path: Path) 
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
 
     await _collect_session_events(session.prompt("Please fix the broken CLI output."))
@@ -2854,10 +2991,12 @@ async def test_session_auto_names_first_unnamed_managed_session(tmp_path: Path) 
 
 
 @pytest.mark.anyio
-async def test_session_auto_naming_does_not_delay_the_agent_request(tmp_path: Path) -> None:
+async def test_session_auto_naming_does_not_delay_the_agent_request(
+    task_group, tmp_path: Path
+) -> None:
     class NamingWaitsForReplyProvider:
         def __init__(self) -> None:
-            self.reply_requested = asyncio.Event()
+            self.reply_requested = anyio.Event()
             self.systems: list[str] = []
 
         def stream_response(
@@ -2901,10 +3040,11 @@ async def test_session_auto_naming_does_not_delay_the_agent_request(tmp_path: Pa
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
 
-    await asyncio.wait_for(_collect_session_events(session.prompt("Name me in parallel")), 2)
+    await wait_for(_collect_session_events(session.prompt("Name me in parallel")), 2)
 
     assert provider.systems[0] == SESSION_NAME_SYSTEM_PROMPT
     assert len(provider.systems) == 2
@@ -2918,12 +3058,14 @@ async def test_session_auto_naming_does_not_delay_the_agent_request(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_path: Path) -> None:
+async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(
+    task_group, tmp_path: Path
+) -> None:
     """Naming outliving the reply must not retitle a session adopted meanwhile."""
 
     class NamingBlocksUntilReleasedProvider:
         def __init__(self) -> None:
-            self.naming_release = asyncio.Event()
+            self.naming_release = anyio.Event()
             self.systems: list[str] = []
 
         def stream_response(
@@ -2964,7 +3106,8 @@ async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_pat
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
     from dataclasses import replace as dataclass_replace
 
@@ -2974,7 +3117,8 @@ async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_pat
             storage=JsonlSessionStorage(other.path),
             session_id=other.id,
             extension_runtime=session.extension_runtime,
-        )
+        ),
+        task_group=task_group,
     )
 
     stream = session.prompt("Name me in parallel")
@@ -2988,14 +3132,14 @@ async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_pat
 
     # A pending collector pulls the harness stream to exhaustion, leaving the
     # harness idle while the naming request is still in flight.
-    collector = asyncio.create_task(drain())
+    collector = start_task(task_group, drain())
     while session.is_running:
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
     assert not session.is_running
     await session._adopt_replacement(replacement, reason="branch")  # noqa: SLF001
 
     provider.naming_release.set()
-    await asyncio.wait_for(collector, 2)
+    await wait_for(collector, 2)
 
     # The stale naming result is dropped: the adopted session keeps its own
     # (missing) title and the originating record is not retitled with a result
@@ -3009,7 +3153,9 @@ async def test_auto_naming_does_not_rename_a_session_adopted_mid_request(tmp_pat
 
 
 @pytest.mark.anyio
-async def test_session_cancels_auto_naming_when_prompt_stream_closes(tmp_path: Path) -> None:
+async def test_session_cancels_auto_naming_when_prompt_stream_closes(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake")
@@ -3023,19 +3169,20 @@ async def test_session_cancels_auto_naming_when_prompt_stream_closes(tmp_path: P
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
     stream = session.prompt("Close before naming finishes")
     async for event in stream:
         if isinstance(event, MessageEndEvent) and isinstance(event.message, UserMessage):
             break
     await anext(stream)
-    await asyncio.wait_for(provider.started.wait(), 1)
+    await wait_for(provider.started.wait(), 1)
 
     await stream.aclose()
     provider.release.set()
     for _ in range(10):
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
 
     unnamed = manager.get_session(record.id)
     assert unnamed is not None
@@ -3043,7 +3190,9 @@ async def test_session_cancels_auto_naming_when_prompt_stream_closes(tmp_path: P
 
 
 @pytest.mark.anyio
-async def test_session_yields_expanded_custom_prompt_before_auto_naming(tmp_path: Path) -> None:
+async def test_session_yields_expanded_custom_prompt_before_auto_naming(
+    task_group, tmp_path: Path
+) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake")
@@ -3073,13 +3222,14 @@ async def test_session_yields_expanded_custom_prompt_before_auto_naming(tmp_path
             session_id=record.id,
             session_manager=manager,
             resource_paths=TauResourcePaths(root=resources_root, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
 
     stream = session.prompt("/review src/app.py")
     for _ in range(3):
         await anext(stream)
-    prompt_event = await asyncio.wait_for(anext(stream), timeout=1)
+    prompt_event = await wait_for(anext(stream), timeout=1)
 
     assert isinstance(prompt_event, MessageEndEvent)
     assert isinstance(prompt_event.message, UserMessage)
@@ -3093,7 +3243,7 @@ async def test_session_yields_expanded_custom_prompt_before_auto_naming(tmp_path
 
 
 @pytest.mark.anyio
-async def test_session_auto_name_falls_back_when_provider_fails(tmp_path: Path) -> None:
+async def test_session_auto_name_falls_back_when_provider_fails(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake")
@@ -3117,7 +3267,8 @@ async def test_session_auto_name_falls_back_when_provider_fails(tmp_path: Path) 
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
 
     await _collect_session_events(session.prompt("Investigate flaky session restore tests"))
@@ -3136,6 +3287,7 @@ async def test_session_auto_name_falls_back_when_provider_fails(tmp_path: Path) 
 
 @pytest.mark.anyio
 async def test_session_auto_name_falls_back_when_provider_returns_unusable_title(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -3162,7 +3314,8 @@ async def test_session_auto_name_falls_back_when_provider_returns_unusable_title
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
 
     await _collect_session_events(session.prompt("Debug failing model picker"))
@@ -3173,7 +3326,7 @@ async def test_session_auto_name_falls_back_when_provider_returns_unusable_title
 
 
 @pytest.mark.anyio
-async def test_session_auto_name_does_not_overwrite_manual_name(tmp_path: Path) -> None:
+async def test_session_auto_name_does_not_overwrite_manual_name(task_group, tmp_path: Path) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     record = manager.create_session(cwd=tmp_path, model="fake", title="Manual name")
@@ -3194,7 +3347,8 @@ async def test_session_auto_name_does_not_overwrite_manual_name(tmp_path: Path) 
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
 
     await _collect_session_events(session.prompt("Rename this automatically"))
@@ -3207,7 +3361,7 @@ async def test_session_auto_name_does_not_overwrite_manual_name(tmp_path: Path) 
 
 @pytest.mark.anyio
 async def test_manual_name_wins_while_auto_name_is_in_flight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
@@ -3222,7 +3376,8 @@ async def test_manual_name_wins_while_auto_name_is_in_flight(
             cwd=tmp_path,
             session_id=record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
     metadata_names: list[str | None] = []
     original_emit = session.extension_runtime.emit_event
@@ -3233,14 +3388,14 @@ async def test_manual_name_wins_while_auto_name_is_in_flight(
         await original_emit(event)
 
     monkeypatch.setattr(session.extension_runtime, "emit_event", record_metadata_event)
-    prompt_task = asyncio.create_task(
-        _collect_session_events(session.prompt("Generate a session name"))
+    prompt_task = start_task(
+        task_group, _collect_session_events(session.prompt("Generate a session name"))
     )
     await provider.started.wait()
 
     assert await session.set_session_name("Manual name") == "Manual name"
     provider.release.set()
-    await prompt_task
+    await await_task(prompt_task)
 
     updated = manager.get_session(record.id)
     assert updated is not None
@@ -3250,6 +3405,7 @@ async def test_manual_name_wins_while_auto_name_is_in_flight(
 
 @pytest.mark.anyio
 async def test_session_auto_name_does_not_index_new_session_before_first_persist(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -3277,7 +3433,8 @@ async def test_session_auto_name_does_not_index_new_session_before_first_persist
             session_id=record.id,
             session_manager=manager,
             index_on_first_persist=True,
-        )
+        ),
+        task_group=task_group,
     )
 
     stream = session.prompt("Stop before the first persisted message")
@@ -3289,7 +3446,7 @@ async def test_session_auto_name_does_not_index_new_session_before_first_persist
 
 
 @pytest.mark.anyio
-async def test_session_loads_and_expands_skills(tmp_path: Path) -> None:
+async def test_session_loads_and_expands_skills(task_group, tmp_path: Path) -> None:
     resource_root = tmp_path / "resources"
     skills_dir = resource_root / "skills" / "testing"
     skills_dir.mkdir(parents=True)
@@ -3311,7 +3468,7 @@ async def test_session_loads_and_expands_skills(tmp_path: Path) -> None:
         cwd=tmp_path,
         resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     _events = await _collect_session_events(session.prompt("/skill:testing\n\nadd tests"))
 
@@ -3323,7 +3480,7 @@ async def test_session_loads_and_expands_skills(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_session_skills_disabled_suppresses_skill_index(tmp_path: Path) -> None:
+async def test_session_skills_disabled_suppresses_skill_index(task_group, tmp_path: Path) -> None:
     resource_root = tmp_path / "resources"
     skills_dir = resource_root / "skills"
     skills_dir.mkdir(parents=True)
@@ -3350,7 +3507,7 @@ async def test_session_skills_disabled_suppresses_skill_index(tmp_path: Path) ->
         skills_enabled=False,
         resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     _events = await _collect_session_events(session.prompt("Hello"))
 
@@ -3366,7 +3523,7 @@ async def test_session_skills_disabled_suppresses_skill_index(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_session_reload_preserves_disabled_skills(tmp_path: Path) -> None:
+async def test_session_reload_preserves_disabled_skills(task_group, tmp_path: Path) -> None:
     resource_root = tmp_path / "resources"
     skills_dir = resource_root / "skills"
     skills_dir.mkdir(parents=True)
@@ -3383,7 +3540,8 @@ async def test_session_reload_preserves_disabled_skills(tmp_path: Path) -> None:
             cwd=tmp_path,
             skills_enabled=False,
             resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.skills == ()
@@ -3396,6 +3554,7 @@ async def test_session_reload_preserves_disabled_skills(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_system_command_shows_prompt_without_persisting_or_adding_context(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -3407,7 +3566,8 @@ async def test_system_command_shows_prompt_without_persisting_or_adding_context(
             system="You are Tau.",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     before_messages = session.messages
@@ -3427,7 +3587,9 @@ async def test_system_command_shows_prompt_without_persisting_or_adding_context(
 
 
 @pytest.mark.anyio
-async def test_session_expands_prompt_templates_as_slash_commands(tmp_path: Path) -> None:
+async def test_session_expands_prompt_templates_as_slash_commands(
+    task_group, tmp_path: Path
+) -> None:
     resource_root = tmp_path / "resources"
     prompts_dir = resource_root / "prompts"
     prompts_dir.mkdir(parents=True)
@@ -3452,7 +3614,7 @@ async def test_session_expands_prompt_templates_as_slash_commands(tmp_path: Path
         cwd=tmp_path,
         resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     assert [template.name for template in session.prompt_templates] == ["example"]
     assert session.handle_command("/example src/app.py").handled is False
@@ -3463,7 +3625,9 @@ async def test_session_expands_prompt_templates_as_slash_commands(tmp_path: Path
 
 
 @pytest.mark.anyio
-async def test_reserved_prompts_template_cannot_shadow_picker_command(tmp_path: Path) -> None:
+async def test_reserved_prompts_template_cannot_shadow_picker_command(
+    task_group, tmp_path: Path
+) -> None:
     resource_root = tmp_path / "resources"
     prompts_dir = resource_root / "prompts"
     prompts_dir.mkdir(parents=True)
@@ -3477,7 +3641,8 @@ async def test_reserved_prompts_template_cannot_shadow_picker_command(tmp_path: 
             storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
             cwd=tmp_path,
             resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
 
     result = session.handle_command("/prompts")
@@ -3493,7 +3658,9 @@ async def test_reserved_prompts_template_cannot_shadow_picker_command(tmp_path: 
 
 
 @pytest.mark.anyio
-async def test_reserved_tools_template_cannot_shadow_picker_command(tmp_path: Path) -> None:
+async def test_reserved_tools_template_cannot_shadow_picker_command(
+    task_group, tmp_path: Path
+) -> None:
     resource_root = tmp_path / "resources"
     prompts_dir = resource_root / "prompts"
     prompts_dir.mkdir(parents=True)
@@ -3507,7 +3674,8 @@ async def test_reserved_tools_template_cannot_shadow_picker_command(tmp_path: Pa
             storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
             cwd=tmp_path,
             resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
 
     result = session.handle_command("/tools")
@@ -3523,7 +3691,9 @@ async def test_reserved_tools_template_cannot_shadow_picker_command(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_session_skill_index_lets_agent_read_relevant_skill_file(tmp_path: Path) -> None:
+async def test_session_skill_index_lets_agent_read_relevant_skill_file(
+    task_group, tmp_path: Path
+) -> None:
     resource_root = tmp_path / "resources"
     skills_dir = resource_root / "skills" / "testing"
     skills_dir.mkdir(parents=True)
@@ -3558,7 +3728,8 @@ async def test_session_skill_index_lets_agent_read_relevant_skill_file(tmp_path:
             storage=storage,
             cwd=tmp_path,
             resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
 
     _events = await _collect_session_events(session.prompt("Add tests."))
@@ -3578,6 +3749,7 @@ async def test_session_skill_index_lets_agent_read_relevant_skill_file(tmp_path:
 
 @pytest.mark.anyio
 async def test_session_loads_with_resource_diagnostics_instead_of_failing(
+    task_group,
     tmp_path: Path,
 ) -> None:
     resource_root = tmp_path / "resources"
@@ -3595,7 +3767,7 @@ async def test_session_loads_with_resource_diagnostics_instead_of_failing(
         resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
     )
 
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
 
     assert "good" in {skill.name for skill in session.skills}
     assert len(session.resource_diagnostics) == 1
@@ -3606,7 +3778,7 @@ async def test_session_loads_with_resource_diagnostics_instead_of_failing(
 
 
 @pytest.mark.anyio
-async def test_session_loads_tau_native_system_prompt_files(tmp_path: Path) -> None:
+async def test_session_loads_tau_native_system_prompt_files(task_group, tmp_path: Path) -> None:
     tau_home = tmp_path / "tau-home"
     project_tau = tmp_path / ".tau"
     tau_home.mkdir()
@@ -3625,7 +3797,8 @@ async def test_session_loads_tau_native_system_prompt_files(tmp_path: Path) -> N
             cwd=tmp_path,
             trust_default="always",
             resource_paths=TauResourcePaths(root=tau_home, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.system_prompt.startswith("Project base\n\nUser append\n\nProject append")
@@ -3659,6 +3832,7 @@ async def test_session_loads_tau_native_system_prompt_files(tmp_path: Path) -> N
 
 @pytest.mark.anyio
 async def test_explicit_base_overrides_file_while_explicit_append_composes(
+    task_group,
     tmp_path: Path,
 ) -> None:
     tau_home = tmp_path / "tau-home"
@@ -3679,7 +3853,8 @@ async def test_explicit_base_overrides_file_while_explicit_append_composes(
             trust_default="always",
             custom_system_prompt="Explicit base",
             append_system_prompt="Explicit append",
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.system_prompt.startswith(
@@ -3697,7 +3872,9 @@ async def test_explicit_base_overrides_file_while_explicit_append_composes(
 
 
 @pytest.mark.anyio
-async def test_session_reload_tracks_system_prompt_file_precedence(tmp_path: Path) -> None:
+async def test_session_reload_tracks_system_prompt_file_precedence(
+    task_group, tmp_path: Path
+) -> None:
     tau_home = tmp_path / "tau-home"
     project_tau = tmp_path / ".tau"
     tau_home.mkdir()
@@ -3713,7 +3890,8 @@ async def test_session_reload_tracks_system_prompt_file_precedence(tmp_path: Pat
             cwd=tmp_path,
             trust_default="always",
             resource_paths=TauResourcePaths(root=tau_home, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
     assert "You are an expert coding assistant operating inside Tau" in session.system_prompt
 
@@ -3753,7 +3931,9 @@ async def test_session_reload_tracks_system_prompt_file_precedence(tmp_path: Pat
 
 
 @pytest.mark.anyio
-async def test_failed_system_prompt_file_reload_keeps_previous_prompt(tmp_path: Path) -> None:
+async def test_failed_system_prompt_file_reload_keeps_previous_prompt(
+    task_group, tmp_path: Path
+) -> None:
     tau_home = tmp_path / "tau-home"
     tau_home.mkdir()
     prompt_path = tau_home / "SYSTEM.md"
@@ -3765,7 +3945,8 @@ async def test_failed_system_prompt_file_reload_keeps_previous_prompt(tmp_path: 
             storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
             cwd=tmp_path,
             resource_paths=TauResourcePaths(root=tau_home, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
     previous = session.system_prompt
 
@@ -3777,7 +3958,9 @@ async def test_failed_system_prompt_file_reload_keeps_previous_prompt(tmp_path: 
 
 
 @pytest.mark.anyio
-async def test_new_session_adopts_system_prompt_resource_tracking(tmp_path: Path) -> None:
+async def test_new_session_adopts_system_prompt_resource_tracking(
+    task_group, tmp_path: Path
+) -> None:
     tau_home = tmp_path / "tau-home"
     tau_home.mkdir()
     prompt_path = tau_home / "SYSTEM.md"
@@ -3793,7 +3976,8 @@ async def test_new_session_adopts_system_prompt_resource_tracking(tmp_path: Path
             session_id=record.id,
             session_manager=manager,
             resource_paths=TauResourcePaths(root=tau_home, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
 
     prompt_path.write_text("Base B", encoding="utf-8")
@@ -3808,7 +3992,9 @@ async def test_new_session_adopts_system_prompt_resource_tracking(tmp_path: Path
 
 
 @pytest.mark.anyio
-async def test_session_reload_refreshes_resources_and_system_prompt(tmp_path: Path) -> None:
+async def test_session_reload_refreshes_resources_and_system_prompt(
+    task_group, tmp_path: Path
+) -> None:
     resource_root = tmp_path / "resources"
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
     provider = FakeProvider(
@@ -3827,7 +4013,8 @@ async def test_session_reload_refreshes_resources_and_system_prompt(tmp_path: Pa
             cwd=tmp_path,
             trust_default="always",
             resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
     assert session.skills == ()
     assert session.context_files == ()
@@ -3858,7 +4045,9 @@ async def test_session_reload_refreshes_resources_and_system_prompt(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_session_reload_detects_disable_model_invocation_change(tmp_path: Path) -> None:
+async def test_session_reload_detects_disable_model_invocation_change(
+    task_group, tmp_path: Path
+) -> None:
     resource_root = tmp_path / "resources"
     skills_dir = resource_root / "skills" / "testing"
     skills_dir.mkdir(parents=True)
@@ -3876,7 +4065,8 @@ async def test_session_reload_detects_disable_model_invocation_change(tmp_path: 
             cwd=tmp_path,
             trust_default="always",
             resource_paths=TauResourcePaths(root=resource_root, agents_root=None),
-        )
+        ),
+        task_group=task_group,
     )
     assert "<name>testing</name>" in session.system_prompt
 
@@ -3894,6 +4084,7 @@ async def test_session_reload_detects_disable_model_invocation_change(tmp_path: 
 
 @pytest.mark.anyio
 async def test_session_reload_skips_provider_settings_refresh(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3915,7 +4106,8 @@ async def test_session_reload_skips_provider_settings_refresh(
             provider_settings=ProviderSettings(
                 providers=(OpenAICompatibleProviderConfig(name="openai"),)
             ),
-        )
+        ),
+        task_group=task_group,
     )
 
     command = session.handle_command("/reload")
@@ -3925,6 +4117,7 @@ async def test_session_reload_skips_provider_settings_refresh(
 
 @pytest.mark.anyio
 async def test_session_reload_leaves_system_prompt_when_inputs_are_unchanged(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3935,7 +4128,8 @@ async def test_session_reload_leaves_system_prompt_when_inputs_are_unchanged(
             model="fake",
             storage=storage,
             cwd=tmp_path,
-        )
+        ),
+        task_group=task_group,
     )
 
     def fail_build_system_prompt(options: object) -> str:
@@ -3957,6 +4151,7 @@ async def test_session_reload_leaves_system_prompt_when_inputs_are_unchanged(
 
 @pytest.mark.anyio
 async def test_session_provider_settings_reload_uses_session_paths(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3979,7 +4174,8 @@ async def test_session_provider_settings_reload_uses_session_paths(
                 providers=(OpenAICompatibleProviderConfig(name="openai"),)
             ),
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     session.reload_provider_settings()
@@ -3989,6 +4185,7 @@ async def test_session_provider_settings_reload_uses_session_paths(
 
 @pytest.mark.anyio
 async def test_session_compact_persists_summary_and_rebuilds_context(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -4018,7 +4215,7 @@ async def test_session_compact_persists_summary_and_rebuilds_context(
             ],
         ]
     )
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
     _events = await _collect_session_events(session.prompt("Explain sessions."))
 
     message_count_before = len(session.messages)
@@ -4071,6 +4268,7 @@ async def test_session_compact_persists_summary_and_rebuilds_context(
 
 @pytest.mark.anyio
 async def test_session_auto_compacts_after_response_when_threshold_is_exceeded(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -4103,7 +4301,8 @@ async def test_session_auto_compacts_after_response_when_threshold_is_exceeded(
             storage=storage,
             cwd=tmp_path,
             auto_compact_token_threshold=1,
-        )
+        ),
+        task_group=task_group,
     )
     _first_events = await _collect_session_events(session.prompt(large_prompt))
 
@@ -4133,6 +4332,7 @@ async def test_session_auto_compacts_after_response_when_threshold_is_exceeded(
 
 @pytest.mark.anyio
 async def test_session_auto_compacts_from_provider_reported_usage(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -4172,7 +4372,8 @@ async def test_session_auto_compacts_from_provider_reported_usage(
             storage=storage,
             cwd=tmp_path,
             auto_compact_token_threshold=50_000,
-        )
+        ),
+        task_group=task_group,
     )
 
     # The first turn is large enough to provide a compaction cut point, while its
@@ -4189,6 +4390,7 @@ async def test_session_auto_compacts_from_provider_reported_usage(
 
 @pytest.mark.anyio
 async def test_session_auto_compacts_with_pi_style_default_threshold(
+    task_group,
     tmp_path: Path,
 ) -> None:
     storage = JsonlSessionStorage(tmp_path / "session.jsonl")
@@ -4229,7 +4431,8 @@ async def test_session_auto_compacts_with_pi_style_default_threshold(
             cwd=tmp_path,
             provider_name="local",
             provider_settings=settings,
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.context_window_tokens == 20_000
@@ -4246,6 +4449,7 @@ async def test_session_auto_compacts_with_pi_style_default_threshold(
 
 @pytest.mark.anyio
 async def test_session_uses_live_provider_limits_for_compaction_threshold(
+    task_group,
     tmp_path: Path,
 ) -> None:
     provider = ModelLimitsFakeProvider(
@@ -4276,7 +4480,8 @@ async def test_session_uses_live_provider_limits_for_compaction_threshold(
             cwd=tmp_path,
             provider_name="openai-codex",
             provider_settings=settings,
-        )
+        ),
+        task_group=task_group,
     )
 
     assert provider.discovery_calls == ["gpt-5.6-sol"]
@@ -4288,6 +4493,7 @@ async def test_session_uses_live_provider_limits_for_compaction_threshold(
 
 @pytest.mark.anyio
 async def test_session_uses_cached_codex_model_inventory_before_live_refresh(
+    task_group,
     tmp_path: Path,
 ) -> None:
     tau_paths = TauPaths(home=tmp_path / ".tau")
@@ -4331,7 +4537,8 @@ async def test_session_uses_cached_codex_model_inventory_before_live_refresh(
             provider_name="openai-codex",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     try:
@@ -4346,6 +4553,7 @@ async def test_session_uses_cached_codex_model_inventory_before_live_refresh(
 
 @pytest.mark.anyio
 async def test_session_publishes_authenticated_codex_model_inventory(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -4400,7 +4608,8 @@ async def test_session_publishes_authenticated_codex_model_inventory(
             provider_name="openai-codex",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert provider.catalog_calls == 1
@@ -4432,7 +4641,7 @@ async def test_session_publishes_authenticated_codex_model_inventory(
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("preconstructed", [False, True])
 async def test_codex_live_only_model_is_discovered_before_startup_validation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resume: bool, preconstructed: bool
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resume: bool, preconstructed: bool
 ) -> None:
     monkeypatch.delenv("TAU_OFFLINE", raising=False)
     static = OpenAICodexProviderConfig(models=("static-model",), default_model="static-model")
@@ -4469,7 +4678,8 @@ async def test_codex_live_only_model_is_discovered_before_startup_validation(
             cwd=tmp_path,
             storage=storage,
             extensions_enabled=False,
-        )
+        ),
+        task_group=task_group,
     )
     try:
         assert session.model == "live-model"
@@ -4485,7 +4695,7 @@ async def test_codex_live_only_model_is_discovered_before_startup_validation(
 @pytest.mark.anyio
 @pytest.mark.parametrize("offline", [False, True])
 async def test_codex_unknown_startup_model_is_not_silently_substituted(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, offline: bool
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, offline: bool
 ) -> None:
     if offline:
         monkeypatch.setenv("TAU_OFFLINE", "1")
@@ -4509,7 +4719,8 @@ async def test_codex_unknown_startup_model_is_not_silently_substituted(
                 cwd=tmp_path,
                 storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
                 extensions_enabled=False,
-            )
+            ),
+            task_group=task_group,
         )
     assert discovery.catalog_calls == (0 if offline else 1)
     assert discovery.closed is not offline
@@ -4517,7 +4728,7 @@ async def test_codex_unknown_startup_model_is_not_silently_substituted(
 
 @pytest.mark.anyio
 async def test_codex_missing_active_model_survives_settings_refresh(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     static = OpenAICodexProviderConfig(models=("static-model",), default_model="static-model")
     settings = ProviderSettings(default_provider="openai-codex", providers=(static,))
@@ -4537,7 +4748,8 @@ async def test_codex_missing_active_model_survives_settings_refresh(
             cwd=tmp_path,
             storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
             extensions_enabled=False,
-        )
+        ),
+        task_group=task_group,
     )
     try:
         assert session.provider_config("openai-codex").models == ("live-model",)
@@ -4554,6 +4766,7 @@ async def test_codex_missing_active_model_survives_settings_refresh(
 @pytest.mark.parametrize("refreshed_models", [(), ("new-model",)])
 @pytest.mark.parametrize("preview_other_provider", [False, True])
 async def test_provider_reload_keeps_committed_runtime_when_catalog_drops_active_model(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     refreshed_models: tuple[str, ...],
@@ -4599,7 +4812,8 @@ async def test_provider_reload_keeps_committed_runtime_when_catalog_drops_active
             cwd=tmp_path,
             storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
             extensions_enabled=False,
-        )
+        ),
+        task_group=task_group,
     )
     runtime = session.provider
     monkeypatch.setattr(coding_session_module, "load_provider_settings", lambda *a: refreshed)
@@ -4620,7 +4834,7 @@ async def test_provider_reload_keeps_committed_runtime_when_catalog_drops_active
 
 @pytest.mark.anyio
 async def test_provider_reload_uses_committed_model_with_cross_provider_preview(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("LOCAL_API_KEY", "test-key")
     active = OpenAICompatibleProviderConfig(
@@ -4649,7 +4863,8 @@ async def test_provider_reload_uses_committed_model_with_cross_provider_preview(
             cwd=tmp_path,
             storage=JsonlSessionStorage(tmp_path / "session.jsonl"),
             extensions_enabled=False,
-        )
+        ),
+        task_group=task_group,
     )
     session.preview_model_choice(ModelChoice("local", "qwen"))
     created: list[str] = []
@@ -4672,6 +4887,7 @@ async def test_provider_reload_uses_committed_model_with_cross_provider_preview(
 
 @pytest.mark.anyio
 async def test_session_skips_codex_catalog_discovery_offline(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -4700,7 +4916,8 @@ async def test_session_skips_codex_catalog_discovery_offline(
             cwd=tmp_path,
             provider_name="openai-codex",
             provider_settings=settings,
-        )
+        ),
+        task_group=task_group,
     )
 
     assert provider.catalog_calls == 0
@@ -4711,6 +4928,7 @@ async def test_session_skips_codex_catalog_discovery_offline(
 
 @pytest.mark.anyio
 async def test_session_discovers_codex_inventory_while_another_provider_is_active(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -4752,7 +4970,8 @@ async def test_session_discovers_codex_inventory_while_another_provider_is_activ
             provider_name="local",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     await session._refresh_codex_model_catalog()
@@ -4764,6 +4983,7 @@ async def test_session_discovers_codex_inventory_while_another_provider_is_activ
 
 @pytest.mark.anyio
 async def test_session_falls_back_when_live_model_limit_discovery_fails(
+    task_group,
     tmp_path: Path,
 ) -> None:
     provider = ModelLimitsFakeProvider([], error=RuntimeError("catalog unavailable"))
@@ -4787,7 +5007,8 @@ async def test_session_falls_back_when_live_model_limit_discovery_fails(
             cwd=tmp_path,
             provider_name="openai-codex",
             provider_settings=settings,
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.context_window_tokens == 272_000
@@ -4798,6 +5019,7 @@ async def test_session_falls_back_when_live_model_limit_discovery_fails(
 
 @pytest.mark.anyio
 async def test_session_compacts_and_retries_once_after_context_overflow(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -4824,7 +5046,7 @@ async def test_session_compacts_and_retries_once_after_context_overflow(
             ],
         ]
     )
-    session = await CodingSession.load(_config(tmp_path, provider, storage))
+    session = await CodingSession.load(_config(tmp_path, provider, storage), task_group=task_group)
     extension_events = _record_extension_events(session, monkeypatch)
     _first_events = await _collect_session_events(session.prompt(large_prompt))
     _second_events = await _collect_session_events(session.prompt("Keep this recent turn."))
@@ -4866,7 +5088,7 @@ async def test_session_compacts_and_retries_once_after_context_overflow(
 
 @pytest.mark.anyio
 async def test_huggingface_session_pins_successful_automatic_route(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     created: list[tuple[str | None, object | None]] = []
 
@@ -4907,7 +5129,8 @@ async def test_huggingface_session_pins_successful_automatic_route(
             provider_name="huggingface",
             provider_settings=ProviderSettings(providers=(provider_config,)),
             runtime_provider_config=provider_config,
-        )
+        ),
+        task_group=task_group,
     )
 
     observer = created[0][1]
@@ -4974,7 +5197,7 @@ def test_huggingface_route_failover_requires_retryable_pre_output_error(
 
 @pytest.mark.anyio
 async def test_huggingface_automatic_pin_fails_over_and_repins(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     model = "moonshotai/Kimi-K3"
     created: list[tuple[str | None, FakeProvider]] = []
@@ -5038,7 +5261,8 @@ async def test_huggingface_automatic_pin_fails_over_and_repins(
             provider_settings=ProviderSettings(providers=(provider_config,)),
             runtime_provider_config=provider_config,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     events = await _collect_session_events(session.prompt("Continue the task"))
@@ -5078,7 +5302,7 @@ async def test_huggingface_automatic_pin_fails_over_and_repins(
 
 @pytest.mark.anyio
 async def test_huggingface_automatic_failover_stops_after_one_failed_fallback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     model = "moonshotai/Kimi-K3"
     created: list[str | None] = []
@@ -5136,7 +5360,8 @@ async def test_huggingface_automatic_failover_stops_after_one_failed_fallback(
                 root=tmp_path / ".tau",
                 paths=TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"),
             ),
-        )
+        ),
+        task_group=task_group,
     )
 
     events = await _collect_session_events(session.prompt("Continue the task"))
@@ -5151,7 +5376,7 @@ async def test_huggingface_automatic_failover_stops_after_one_failed_fallback(
 
 @pytest.mark.anyio
 async def test_huggingface_continue_uses_automatic_route_failover(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     model = "moonshotai/Kimi-K3"
     created: list[str | None] = []
@@ -5202,7 +5427,8 @@ async def test_huggingface_continue_uses_automatic_route_failover(
                 root=tmp_path / ".tau",
                 paths=TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"),
             ),
-        )
+        ),
+        task_group=task_group,
     )
 
     events = await _collect_session_events(session.continue_())
@@ -5220,7 +5446,7 @@ async def test_huggingface_continue_uses_automatic_route_failover(
 
 @pytest.mark.anyio
 async def test_huggingface_fixed_pin_does_not_fail_over(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     model = "moonshotai/Kimi-K3"
     created: list[str | None] = []
@@ -5278,7 +5504,8 @@ async def test_huggingface_fixed_pin_does_not_fail_over(
                 root=tmp_path / ".tau",
                 paths=TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"),
             ),
-        )
+        ),
+        task_group=task_group,
     )
 
     events = await _collect_session_events(session.prompt("Continue the task"))
@@ -5293,7 +5520,7 @@ async def test_huggingface_fixed_pin_does_not_fail_over(
 
 @pytest.mark.anyio
 async def test_huggingface_session_re_resolves_pin_on_model_switch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     created: list[tuple[str | None, str | None]] = []
 
@@ -5344,7 +5571,8 @@ async def test_huggingface_session_re_resolves_pin_on_model_switch(
                 root=tmp_path / ".tau",
                 paths=TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"),
             ),
-        )
+        ),
+        task_group=task_group,
     )
 
     session.set_model("deepseek-ai/DeepSeek-V4-Flash")
@@ -5361,7 +5589,7 @@ async def test_huggingface_session_re_resolves_pin_on_model_switch(
 
 @pytest.mark.anyio
 async def test_startup_model_override_rebuilds_model_dependent_runtime_provider(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     created: list[tuple[str | None, str | None]] = []
 
@@ -5404,7 +5632,8 @@ async def test_startup_model_override_rebuilds_model_dependent_runtime_provider(
                 root=tmp_path / ".tau",
                 paths=TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"),
             ),
-        )
+        ),
+        task_group=task_group,
     )
 
     await session.apply_startup_model_override(override_model)
@@ -5420,7 +5649,7 @@ async def test_startup_model_override_rebuilds_model_dependent_runtime_provider(
 
 @pytest.mark.anyio
 async def test_session_switches_configured_provider(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     created_providers: list[SwitchableFakeProvider] = []
 
@@ -5462,7 +5691,8 @@ async def test_session_switches_configured_provider(
             cwd=tmp_path,
             provider_name="openai",
             provider_settings=settings,
-        )
+        ),
+        task_group=task_group,
     )
 
     session.set_provider("local")
@@ -5490,6 +5720,7 @@ async def test_session_switches_configured_provider(
 @pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["new", "resume", "replacement"])
 async def test_session_adoption_transfers_all_runtime_provider_ownership(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     operation: str,
@@ -5542,7 +5773,8 @@ async def test_session_adoption_transfers_all_runtime_provider_ownership(
             provider_settings=settings,
             runtime_provider_config=provider_config,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     if operation == "new":
@@ -5557,7 +5789,8 @@ async def test_session_adoption_transfers_all_runtime_provider_ownership(
                 storage=JsonlSessionStorage(resume_record.path),
                 session_id=resume_record.id,
                 extension_runtime=session.extension_runtime,
-            )
+            ),
+            task_group=task_group,
         )
         await session._adopt_replacement(replacement, reason="branch")
 
@@ -5575,6 +5808,7 @@ async def test_session_adoption_transfers_all_runtime_provider_ownership(
 @pytest.mark.parametrize("seam", ["outgoing_shutdown", "incoming_start"])
 @pytest.mark.parametrize("failure", ["cancel", "error"])
 async def test_aborted_replacement_closes_only_candidate_provider_once(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     operation: str,
@@ -5600,8 +5834,8 @@ async def test_aborted_replacement_closes_only_candidate_provider_once(
         default_model="qwen",
     )
     settings = ProviderSettings(default_provider="local", providers=(provider_config,))
-    candidate_close_started = asyncio.Event()
-    release_candidate_close = asyncio.Event()
+    candidate_close_started = anyio.Event()
+    release_candidate_close = anyio.Event()
     created: list[SwitchableFakeProvider] = []
 
     class ControlledProvider(SwitchableFakeProvider):
@@ -5642,7 +5876,8 @@ async def test_aborted_replacement_closes_only_candidate_provider_once(
             provider_settings=settings,
             runtime_provider_config=provider_config,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
     active_provider = created[0]
     old_runtime = session.extension_runtime
@@ -5657,10 +5892,11 @@ async def test_aborted_replacement_closes_only_candidate_provider_once(
                 storage=JsonlSessionStorage(resume_record.path),
                 session_id=resume_record.id,
                 extension_runtime=old_runtime,
-            )
+            ),
+            task_group=task_group,
         )
 
-    seam_entered = asyncio.Event()
+    seam_entered = anyio.Event()
     real_shutdown = old_runtime.emit_session_shutdown
     real_start = ExtensionRuntime.emit_session_start
 
@@ -5669,7 +5905,7 @@ async def test_aborted_replacement_closes_only_candidate_provider_once(
             seam_entered.set()
             if failure == "error":
                 raise RuntimeError("outgoing shutdown failed")
-            await asyncio.Future()
+            await anyio.sleep_forever()
         await real_shutdown(event_reason)  # type: ignore[arg-type]
 
     async def controlled_start(runtime: ExtensionRuntime, event_reason: str) -> None:
@@ -5677,37 +5913,37 @@ async def test_aborted_replacement_closes_only_candidate_provider_once(
             seam_entered.set()
             if failure == "error":
                 raise RuntimeError("incoming start failed")
-            await asyncio.Future()
+            await anyio.sleep_forever()
         await real_start(runtime, event_reason)  # type: ignore[arg-type]
 
     monkeypatch.setattr(old_runtime, "emit_session_shutdown", controlled_shutdown)
     monkeypatch.setattr(ExtensionRuntime, "emit_session_start", controlled_start)
 
     if operation == "new":
-        lifecycle = asyncio.create_task(session.new_session())
+        lifecycle = start_task(task_group, session.new_session())
     elif operation == "resume":
-        lifecycle = asyncio.create_task(session.resume(resume_record.id))
+        lifecycle = start_task(task_group, session.resume(resume_record.id))
     else:
         assert replacement is not None
-        lifecycle = asyncio.create_task(session._adopt_replacement(replacement, reason="branch"))
+        lifecycle = start_task(task_group, session._adopt_replacement(replacement, reason="branch"))
 
-    await asyncio.wait_for(seam_entered.wait(), timeout=1.0)
+    await wait_for(seam_entered.wait(), timeout=1.0)
     assert len(created) == 2
     candidate_provider = created[1]
     if failure == "cancel":
-        assert lifecycle.cancel() is True
-    await asyncio.wait_for(candidate_close_started.wait(), timeout=1.0)
+        lifecycle.cancel()
+    await wait_for(candidate_close_started.wait(), timeout=1.0)
 
-    assert lifecycle.done() is False
+    assert task_done(lifecycle) is False
     assert active_provider.close_calls == 0
     assert candidate_provider.close_calls == 1
     assert session._harness.config.provider is active_provider  # noqa: SLF001
     assert tuple(session._owned_providers) == (active_provider,)  # noqa: SLF001
 
     release_candidate_close.set()
-    expected_error = asyncio.CancelledError if failure == "cancel" else RuntimeError
+    expected_error = anyio.get_cancelled_exc_class() if failure == "cancel" else RuntimeError
     with pytest.raises(expected_error):
-        await asyncio.wait_for(lifecycle, timeout=1.0)
+        await wait_for(lifecycle, timeout=1.0)
 
     assert active_provider.close_calls == 0
     assert candidate_provider.close_calls == 1
@@ -5718,7 +5954,7 @@ async def test_aborted_replacement_closes_only_candidate_provider_once(
 
 @pytest.mark.anyio
 async def test_failed_cross_provider_switch_preserves_active_runtime(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     settings = ProviderSettings(
         default_provider="openai",
@@ -5747,7 +5983,8 @@ async def test_failed_cross_provider_switch_preserves_active_runtime(
             cwd=tmp_path,
             provider_name="openai",
             provider_settings=settings,
-        )
+        ),
+        task_group=task_group,
     )
     before = (
         session.provider_name,
@@ -5779,6 +6016,7 @@ async def test_failed_cross_provider_switch_preserves_active_runtime(
 
 @pytest.mark.anyio
 async def test_session_switch_uses_session_credential_store(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -5823,7 +6061,8 @@ async def test_session_switch_uses_session_credential_store(
             provider_name="local",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     session.set_provider("openai")
@@ -5833,6 +6072,7 @@ async def test_session_switch_uses_session_credential_store(
 
 @pytest.mark.anyio
 async def test_available_model_choices_hide_unusable_providers(
+    task_group,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5862,7 +6102,8 @@ async def test_available_model_choices_hide_unusable_providers(
             provider_name="openai",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.available_models == ()
@@ -5875,6 +6116,7 @@ async def test_available_model_choices_hide_unusable_providers(
 
 @pytest.mark.anyio
 async def test_available_model_choices_include_stored_credentials(
+    task_group,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5896,7 +6138,8 @@ async def test_available_model_choices_include_stored_credentials(
             provider_name="openai",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.available_providers == ("openai",)
@@ -5907,7 +6150,7 @@ async def test_available_model_choices_include_stored_credentials(
 
 @pytest.mark.anyio
 async def test_cross_provider_preview_uses_previewed_models_and_thinking_capabilities(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     settings = ProviderSettings(
@@ -5943,7 +6186,8 @@ async def test_cross_provider_preview_uses_previewed_models_and_thinking_capabil
             provider_settings=settings,
             runtime_provider_config=settings.get_provider("provider-a"),
             extensions_enabled=False,
-        )
+        ),
+        task_group=task_group,
     )
     before = await storage.read_all()
     assert session._provider_registry.effective("provider-b") is not None
@@ -5969,7 +6213,7 @@ async def test_cross_provider_preview_uses_previewed_models_and_thinking_capabil
 
 @pytest.mark.anyio
 async def test_preview_selection_commit_persists_durable_default_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     settings = ProviderSettings(
@@ -5996,7 +6240,8 @@ async def test_preview_selection_commit_persists_durable_default_model(
             provider_name="local",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     def create_provider(*args: object, **kwargs: object) -> FakeProvider:
@@ -6041,6 +6286,7 @@ async def test_preview_selection_commit_persists_durable_default_model(
     ids=["cross-provider-existing-default", "reselect-active-startup-model"],
 )
 async def test_preview_selection_persists_full_default_choice(
+    task_group,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     active_model: str,
@@ -6080,7 +6326,8 @@ async def test_preview_selection_persists_full_default_choice(
             provider_name="provider-a",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     def create_provider(*args: object, **kwargs: object) -> FakeProvider:
@@ -6118,7 +6365,7 @@ async def test_preview_selection_persists_full_default_choice(
     "other_choice", [ModelChoice("provider-a", "other"), ModelChoice("provider-b", "beta")]
 )
 async def test_preview_selection_reloads_default_changed_by_another_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_choice: ModelChoice
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_choice: ModelChoice
 ) -> None:
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     settings = ProviderSettings(
@@ -6153,7 +6400,8 @@ async def test_preview_selection_reloads_default_changed_by_another_session(
                 provider_name="provider-a",
                 provider_settings=settings,
                 resource_paths=TauResourcePaths(root=paths.home, paths=paths),
-            )
+            ),
+            task_group=task_group,
         )
         for index in range(2)
     ]
@@ -6182,7 +6430,7 @@ async def test_preview_selection_reloads_default_changed_by_another_session(
 
 @pytest.mark.anyio
 async def test_preview_selection_commits_only_at_next_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    task_group, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     settings = ProviderSettings(
@@ -6214,7 +6462,7 @@ async def test_preview_selection_commits_only_at_next_prompt(
         provider_settings=settings,
         runtime_provider_config=settings.get_provider("local"),
     )
-    session = await CodingSession.load(config)
+    session = await CodingSession.load(config, task_group=task_group)
     before = await storage.read_all()
     constructed: list[str] = []
 
@@ -6279,6 +6527,7 @@ async def test_preview_selection_commits_only_at_next_prompt(
 
 @pytest.mark.anyio
 async def test_session_toggles_and_cycles_scoped_models(
+    task_group,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6307,7 +6556,8 @@ async def test_session_toggles_and_cycles_scoped_models(
             provider_name="local",
             provider_settings=settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     llama = ModelChoice(provider_name="local", model="llama")
@@ -6329,7 +6579,7 @@ async def test_session_toggles_and_cycles_scoped_models(
 
 @requires_posix_shell
 @pytest.mark.anyio
-async def test_session_resume_preserves_shell_command_prefix(tmp_path: Path) -> None:
+async def test_session_resume_preserves_shell_command_prefix(task_group, tmp_path: Path) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     first_cwd = tmp_path / "first"
     second_cwd = tmp_path / "second"
@@ -6348,7 +6598,8 @@ async def test_session_resume_preserves_shell_command_prefix(tmp_path: Path) -> 
             session_id=first_record.id,
             session_manager=manager,
             shell_command_prefix="shopt -s expand_aliases\nalias greet='printf resumed-alias'",
-        )
+        ),
+        task_group=task_group,
     )
     await second_storage.append(SessionInfoEntry(cwd=str(second_record.cwd)))
     await second_storage.append(ModelChangeEntry(model="fake"))
@@ -6360,7 +6611,7 @@ async def test_session_resume_preserves_shell_command_prefix(tmp_path: Path) -> 
 
 
 @pytest.mark.anyio
-async def test_session_resumes_indexed_session(tmp_path: Path) -> None:
+async def test_session_resumes_indexed_session(task_group, tmp_path: Path) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     first_cwd = tmp_path / "first"
     first_cwd.mkdir()
@@ -6387,7 +6638,8 @@ async def test_session_resumes_indexed_session(tmp_path: Path) -> None:
             cwd=first_record.cwd,
             session_id=first_record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
     info_entry = SessionInfoEntry(cwd=str(second_record.cwd))
     model_entry = ModelChangeEntry(parent_id=info_entry.id, model="fake")
@@ -6423,6 +6675,7 @@ async def test_session_resumes_indexed_session(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_session_toggle_scoped_model_preserves_newer_provider_file_changes(
+    task_group,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6468,7 +6721,8 @@ async def test_session_toggle_scoped_model_preserves_newer_provider_file_changes
             provider_name="local",
             provider_settings=loaded_settings,
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     session.toggle_scoped_model(ModelChoice(provider_name="local", model="llama"))
@@ -6483,7 +6737,9 @@ async def test_session_toggle_scoped_model_preserves_newer_provider_file_changes
 
 
 @pytest.mark.anyio
-async def test_session_set_model_rejects_model_not_declared_for_provider(tmp_path: Path) -> None:
+async def test_session_set_model_rejects_model_not_declared_for_provider(
+    task_group, tmp_path: Path
+) -> None:
     provider_config = OpenAICompatibleProviderConfig(
         name="openai",
         models=("gpt-5",),
@@ -6498,7 +6754,8 @@ async def test_session_set_model_rejects_model_not_declared_for_provider(tmp_pat
             cwd=tmp_path,
             provider_name="openai",
             provider_settings=ProviderSettings(providers=(provider_config,)),
-        )
+        ),
+        task_group=task_group,
     )
 
     with pytest.raises(
@@ -6512,6 +6769,7 @@ async def test_session_set_model_rejects_model_not_declared_for_provider(tmp_pat
 
 @pytest.mark.anyio
 async def test_session_load_falls_back_when_persisted_model_does_not_match_provider(
+    task_group,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -6550,7 +6808,8 @@ async def test_session_load_falls_back_when_persisted_model_does_not_match_provi
                 providers=(provider_config,),
             ),
             runtime_provider_config=provider_config,
-        )
+        ),
+        task_group=task_group,
     )
 
     assert session.state.model == "gpt-5"
@@ -6560,7 +6819,7 @@ async def test_session_load_falls_back_when_persisted_model_does_not_match_provi
 
 @pytest.mark.anyio
 async def test_session_set_model_persists_default_provider_model(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     tau_paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
@@ -6579,7 +6838,8 @@ async def test_session_set_model_persists_default_provider_model(
             provider_name="openai",
             provider_settings=ProviderSettings(providers=(provider_config,)),
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     session.set_model("gpt-5-mini")
@@ -6591,7 +6851,7 @@ async def test_session_set_model_persists_default_provider_model(
 
 @pytest.mark.anyio
 async def test_session_set_model_choice_persists_default_provider_model(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     tau_paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
@@ -6637,7 +6897,8 @@ async def test_session_set_model_choice_persists_default_provider_model(
             provider_settings=settings,
             runtime_provider_config=settings.get_provider("openai"),
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
     created.clear()
 
@@ -6651,7 +6912,7 @@ async def test_session_set_model_choice_persists_default_provider_model(
 
 @pytest.mark.anyio
 async def test_session_set_model_choice_switches_provider_model_directly(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
@@ -6702,7 +6963,8 @@ async def test_session_set_model_choice_switches_provider_model_directly(
             provider_settings=settings,
             runtime_provider_config=settings.get_provider("openai"),
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
     created.clear()
 
@@ -6716,7 +6978,7 @@ async def test_session_set_model_choice_switches_provider_model_directly(
 
 @pytest.mark.anyio
 async def test_session_set_model_preserves_newer_provider_file_changes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     tau_paths = TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents")
@@ -6751,7 +7013,8 @@ async def test_session_set_model_preserves_newer_provider_file_changes(
             provider_name="openai",
             provider_settings=ProviderSettings(providers=(loaded_provider,)),
             resource_paths=TauResourcePaths(root=tau_paths.home, paths=tau_paths),
-        )
+        ),
+        task_group=task_group,
     )
 
     session.set_model("gpt-5-mini")
@@ -6767,7 +7030,7 @@ async def test_session_set_model_preserves_newer_provider_file_changes(
 @pytest.mark.anyio
 @pytest.mark.parametrize("owns_initial_provider", [False, True])
 async def test_session_new_session_uses_default_provider_model(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, owns_initial_provider: bool
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, owns_initial_provider: bool
 ) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     current_record = manager.create_session(
@@ -6821,7 +7084,8 @@ async def test_session_new_session_uses_default_provider_model(
             provider_name="openrouter",
             provider_settings=settings,
             runtime_provider_config=settings.get_provider("openrouter"),
-        )
+        ),
+        task_group=task_group,
     )
     created.clear()
 
@@ -6838,7 +7102,7 @@ async def test_session_new_session_uses_default_provider_model(
 
 @pytest.mark.anyio
 async def test_session_new_session_is_indexed_after_first_message(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     current_record = manager.create_session(cwd=tmp_path, model="fake", provider_name="fake")
@@ -6886,7 +7150,8 @@ async def test_session_new_session_is_indexed_after_first_message(
             session_manager=manager,
             provider_name="fake",
             provider_settings=settings,
-        )
+        ),
+        task_group=task_group,
     )
 
     _message = await session.new_session()
@@ -6908,7 +7173,7 @@ async def test_session_new_session_is_indexed_after_first_message(
 
 @pytest.mark.anyio
 async def test_session_name_indexes_pending_session_without_prompt(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     current_record = manager.create_session(cwd=tmp_path, model="fake", provider_name="fake")
@@ -6945,7 +7210,8 @@ async def test_session_name_indexes_pending_session_without_prompt(
             session_manager=manager,
             provider_name="fake",
             provider_settings=settings,
-        )
+        ),
+        task_group=task_group,
     )
 
     _message = await session.new_session()
@@ -6971,7 +7237,7 @@ async def test_session_name_indexes_pending_session_without_prompt(
 
 @pytest.mark.anyio
 async def test_session_resume_uses_target_session_provider_model(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     first_cwd = tmp_path / "first"
@@ -7036,7 +7302,8 @@ async def test_session_resume_uses_target_session_provider_model(
             provider_name="openai",
             provider_settings=settings,
             runtime_provider_config=settings.get_provider("openai"),
-        )
+        ),
+        task_group=task_group,
     )
     created.clear()
 
@@ -7049,7 +7316,7 @@ async def test_session_resume_uses_target_session_provider_model(
 
 @pytest.mark.anyio
 async def test_session_resume_missing_provider_preserves_active_provider_model(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     first_cwd = tmp_path / "first"
@@ -7114,7 +7381,8 @@ async def test_session_resume_missing_provider_preserves_active_provider_model(
             provider_name="openai",
             provider_settings=settings,
             runtime_provider_config=settings.get_provider("openai"),
-        )
+        ),
+        task_group=task_group,
     )
     created.clear()
 
@@ -7127,7 +7395,7 @@ async def test_session_resume_missing_provider_preserves_active_provider_model(
 
 @pytest.mark.anyio
 async def test_session_resume_rejects_incompatible_provider_model(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     first_cwd = tmp_path / "first"
@@ -7187,7 +7455,8 @@ async def test_session_resume_rejects_incompatible_provider_model(
             provider_name="openai",
             provider_settings=settings,
             runtime_provider_config=settings.get_provider("openai"),
-        )
+        ),
+        task_group=task_group,
     )
 
     with pytest.raises(
@@ -7201,7 +7470,7 @@ async def test_session_resume_rejects_incompatible_provider_model(
 
 
 @pytest.mark.anyio
-async def test_session_context_usage_recalculates_after_resume(tmp_path: Path) -> None:
+async def test_session_context_usage_recalculates_after_resume(task_group, tmp_path: Path) -> None:
     manager = SessionManager(TauPaths(home=tmp_path / ".tau", agents_home=tmp_path / ".agents"))
     first_cwd = tmp_path / "first"
     first_cwd.mkdir()
@@ -7220,7 +7489,8 @@ async def test_session_context_usage_recalculates_after_resume(tmp_path: Path) -
             cwd=first_record.cwd,
             session_id=first_record.id,
             session_manager=manager,
-        )
+        ),
+        task_group=task_group,
     )
     before_resume_usage = session.context_usage
     info_entry = SessionInfoEntry(cwd=str(second_record.cwd))
@@ -7298,7 +7568,7 @@ def _thinking_override_provider_config(  # noqa: D103
 
 @pytest.mark.anyio
 async def test_new_session_initial_thinking_respects_override(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     provider_config = _thinking_override_provider_config(thinking_defaults={"reasoner": "low"})
@@ -7312,7 +7582,8 @@ async def test_new_session_initial_thinking_respects_override(
             provider_name="openai",
             provider_settings=ProviderSettings(providers=(provider_config,)),
             thinking_level_override="high",
-        )
+        ),
+        task_group=task_group,
     )
 
     # The override beats the remembered per-model default ("low").
@@ -7325,7 +7596,7 @@ async def test_new_session_initial_thinking_respects_override(
 
 @pytest.mark.anyio
 async def test_resumed_session_thinking_override_is_ephemeral(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     provider_config = _thinking_override_provider_config()
@@ -7343,25 +7614,27 @@ async def test_resumed_session_thinking_override_is_ephemeral(
             thinking_level_override=thinking_level_override,  # type: ignore[arg-type]
         )
 
-    first = await CodingSession.load(config())
+    first = await CodingSession.load(config(), task_group=task_group)
     assert first.thinking_level == "low"
     await first._ensure_session_initialized()
 
-    resumed = await CodingSession.load(config(thinking_level_override="high"))
+    resumed = await CodingSession.load(
+        config(thinking_level_override="high"), task_group=task_group
+    )
     assert resumed.thinking_level == "high"
 
     # The override is ephemeral: a later resume without it uses the stored level.
-    plain = await CodingSession.load(config())
+    plain = await CodingSession.load(config(), task_group=task_group)
     assert plain.thinking_level == "low"
 
     # Resuming with an unsupported override is a strict error, not a fallback.
     with pytest.raises(ProviderConfigError, match='Thinking mode "medium" is not available'):
-        await CodingSession.load(config(thinking_level_override="medium"))
+        await CodingSession.load(config(thinking_level_override="medium"), task_group=task_group)
 
 
 @pytest.mark.anyio
 async def test_thinking_override_unsupported_level_raises_on_load(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
     provider_config = _thinking_override_provider_config()
@@ -7377,7 +7650,8 @@ async def test_thinking_override_unsupported_level_raises_on_load(
                 provider_name="openai",
                 provider_settings=ProviderSettings(providers=(provider_config,)),
                 thinking_level_override="medium",
-            )
+            ),
+            task_group=task_group,
         )
 
 
@@ -7421,12 +7695,13 @@ def setup(tau):
 
 @pytest.mark.anyio
 async def test_dynamic_provider_accepts_supported_thinking_override(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
 
     session = await CodingSession.load(
-        _dynamic_thinking_override_config(tmp_path, thinking_level_override="high")
+        _dynamic_thinking_override_config(tmp_path, thinking_level_override="high"),
+        task_group=task_group,
     )
 
     assert session.thinking_level == "high"
@@ -7436,10 +7711,11 @@ async def test_dynamic_provider_accepts_supported_thinking_override(
 
 @pytest.mark.anyio
 async def test_reselect_active_dynamic_model_does_not_persist_defaults(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     session = await CodingSession.load(
-        _dynamic_thinking_override_config(tmp_path, thinking_level_override=None)
+        _dynamic_thinking_override_config(tmp_path, thinking_level_override=None),
+        task_group=task_group,
     )
 
     def unexpected_save(*args: object, **kwargs: object) -> None:
@@ -7456,7 +7732,7 @@ async def test_reselect_active_dynamic_model_does_not_persist_defaults(
 
 @pytest.mark.anyio
 async def test_pending_dynamic_reselection_does_not_persist_after_provider_removal(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     async def create_provider(*args: object, **kwargs: object) -> ClosableFakeProvider:
         return ClosableFakeProvider([])
@@ -7467,7 +7743,8 @@ async def test_pending_dynamic_reselection_does_not_persist_after_provider_remov
     monkeypatch.setattr(coding_session_module, "create_dynamic_model_provider", create_provider)
     monkeypatch.setattr(coding_session_module, "save_default_provider_model", unexpected_save)
     session = await CodingSession.load(
-        _dynamic_thinking_override_config(tmp_path, thinking_level_override=None)
+        _dynamic_thinking_override_config(tmp_path, thinking_level_override=None),
+        task_group=task_group,
     )
     try:
         original_provider = session.provider
@@ -7491,7 +7768,7 @@ async def test_pending_dynamic_reselection_does_not_persist_after_provider_remov
 
 @pytest.mark.anyio
 async def test_dynamic_provider_rejects_unsupported_thinking_override(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    task_group, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
 
@@ -7503,5 +7780,6 @@ async def test_dynamic_provider_rejects_unsupported_thinking_override(
         ),
     ):
         await CodingSession.load(
-            _dynamic_thinking_override_config(tmp_path, thinking_level_override="max")
+            _dynamic_thinking_override_config(tmp_path, thinking_level_override="max"),
+            task_group=task_group,
         )

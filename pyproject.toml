@@ -11,15 +11,15 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "anyio>=4.0",
-    "httpx[socks]>=0.27",
+    "anyio>=4.15,<5",
+    "httpx2[socks]>=2.17,<3",
     "packaging>=24.0",
     "pillow>=11.0",
     "pydantic>=2.11",
     "pygments>=2.18",
     "rich>=13.0",
     "anytext>=9.4.0,<10",
-    "typer>=0.12",
+    "cyclopts>=5.5.3",
 ]
 
 [project.urls]
@@ -36,6 +36,7 @@ dev = [
     "mypy>=1.10",
     "pytest>=8.0",
     "ruff>=0.5",
+    "trio>=0.35.0",
 ]
 
 [tool.hatch.build.targets.wheel]

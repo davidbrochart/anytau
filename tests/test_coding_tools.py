@@ -1,10 +1,11 @@
-import asyncio
 import base64
 import shlex
+import subprocess
 from io import BytesIO
 from pathlib import Path
 from time import monotonic
 
+import anyio
 import pytest
 from PIL import Image
 
@@ -377,26 +378,18 @@ async def test_bash_tool_disconnects_stdin_from_commands(
 ) -> None:
     subprocess_options: dict[str, object] = {}
 
-    class FakeProcess:
-        returncode = 0
+    open_process = anyio.open_process
 
-        async def communicate(self) -> tuple[bytes, None]:
-            return b"", None
-
-    async def fake_create_subprocess_shell(
-        command: str,
-        **options: object,
-    ) -> FakeProcess:
-        del command
+    async def record_process_options(command, **options):
         subprocess_options.update(options)
-        return FakeProcess()
+        return await open_process(command, **options)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_create_subprocess_shell)
+    monkeypatch.setattr(anyio, "open_process", record_process_options)
     tool = create_bash_tool(cwd=tmp_path)
 
-    await tool.execute("test-call", {"command": "python"})
+    await tool.execute("test-call", {"command": "echo hello"})
 
-    assert subprocess_options["stdin"] == asyncio.subprocess.DEVNULL
+    assert subprocess_options["stdin"] == subprocess.DEVNULL
 
 
 @pytest.mark.anyio
@@ -459,7 +452,7 @@ async def test_bash_tool_timeout_kills_shell_children(tmp_path: Path) -> None:
         "test-call", {"command": "(sleep 0.25; touch marker) & wait", "timeout": 0.01}
     )
     duration = monotonic() - start
-    await asyncio.sleep(0.35)
+    await anyio.sleep(0.35)
 
     assert result.details is not None
     assert result.details is not None
@@ -473,13 +466,15 @@ async def test_bash_tool_cancellation_kills_shell_children(tmp_path: Path) -> No
     tool = create_bash_tool(cwd=tmp_path)
     token = FakeCancellationToken()
 
-    task = asyncio.create_task(
-        tool.execute("test-call", {"command": "sleep 1 & wait"}, signal=token)
-    )
-    await asyncio.sleep(0.05)
-    token.cancel()
-    start = monotonic()
-    result = await task
+    async def run_command():
+        return await tool.execute("test-call", {"command": "sleep 1 & wait"}, signal=token)
+
+    async with anyio.create_task_group() as tasks:
+        task = tasks.start_soon(run_command)
+        await anyio.sleep(0.05)
+        token.cancel()
+        start = monotonic()
+        result = await task
     duration = monotonic() - start
 
     assert result.details is not None

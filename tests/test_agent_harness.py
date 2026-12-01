@@ -1,8 +1,9 @@
-import asyncio
 from collections.abc import Mapping
 
+import anyio
 import pytest
 
+from conftest import wait_for
 from pi_event_helpers import assistant_done, assistant_start, text_delta, tool_call_end
 from tau_agent import (
     AgentHarness,
@@ -18,6 +19,7 @@ from tau_agent import (
 )
 from tau_agent.types import JSONValue
 from tau_ai import FakeProvider
+from tau_coding._tasks import await_task, start_task
 
 
 def _texts(harness: AgentHarness) -> list[tuple[str, str]]:
@@ -206,7 +208,7 @@ def test_queue_mutators_return_canonical_snapshots() -> None:
     assert harness.pending_message_count == 0
 
 
-def _blocking_tool(tool_started: "asyncio.Event", release: "asyncio.Event") -> AgentTool:
+def _blocking_tool(tool_started: "anyio.Event", release: "anyio.Event") -> AgentTool:
     async def hang(
         tool_call_id: str,
         arguments: Mapping[str, JSONValue],
@@ -227,7 +229,7 @@ def _blocking_tool(tool_started: "asyncio.Event", release: "asyncio.Event") -> A
     )
 
 
-def _blocking_run_harness(tool_started: "asyncio.Event", release: "asyncio.Event") -> AgentHarness:
+def _blocking_run_harness(tool_started: "anyio.Event", release: "anyio.Event") -> AgentHarness:
     call = ToolCall(id="call-1", name="hang", arguments={})
     assistant = AssistantMessage(content=[call])
     provider = FakeProvider(
@@ -244,11 +246,11 @@ def _blocking_run_harness(tool_started: "asyncio.Event", release: "asyncio.Event
 
 
 @pytest.mark.anyio
-async def test_cancelled_run_notifies_listeners_of_interrupted_tool_repair() -> None:
+async def test_cancelled_run_notifies_listeners_of_interrupted_tool_repair(task_group) -> None:
     # Regression: the cancelled-cleanup repair emitted no events, so
     # push-based subscribers never saw it.
-    tool_started = asyncio.Event()
-    release = asyncio.Event()
+    tool_started = anyio.Event()
+    release = anyio.Event()
     harness = _blocking_run_harness(tool_started, release)
     seen: list[object] = []
     harness.subscribe(seen.append)
@@ -257,12 +259,12 @@ async def test_cancelled_run_notifies_listeners_of_interrupted_tool_repair() -> 
         async for _event in harness.prompt("go"):
             pass
 
-    task = asyncio.create_task(consume())
-    await asyncio.wait_for(tool_started.wait(), timeout=5)
+    task = start_task(task_group, consume())
+    await wait_for(tool_started.wait(), timeout=5)
     harness.cancel()
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await await_task(task)
 
     repair = harness.messages[-1]
     assert isinstance(repair, ToolResultMessage)
@@ -276,9 +278,9 @@ async def test_cancelled_run_notifies_listeners_of_interrupted_tool_repair() -> 
 
 
 @pytest.mark.anyio
-async def test_listener_error_during_teardown_does_not_mask_cancellation() -> None:
-    tool_started = asyncio.Event()
-    release = asyncio.Event()
+async def test_listener_error_during_teardown_does_not_mask_cancellation(task_group) -> None:
+    tool_started = anyio.Event()
+    release = anyio.Event()
     harness = _blocking_run_harness(tool_started, release)
 
     def explode(event: object) -> None:
@@ -291,12 +293,12 @@ async def test_listener_error_during_teardown_does_not_mask_cancellation() -> No
         async for _event in harness.prompt("go"):
             pass
 
-    task = asyncio.create_task(consume())
-    await asyncio.wait_for(tool_started.wait(), timeout=5)
+    task = start_task(task_group, consume())
+    await wait_for(tool_started.wait(), timeout=5)
     harness.cancel()
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await await_task(task)
 
     assert isinstance(harness.messages[-1], ToolResultMessage)
 

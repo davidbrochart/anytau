@@ -1,8 +1,8 @@
 """Pi-compatible tool termination and completed-turn scheduling."""
 
-import asyncio
 from collections.abc import Mapping
 
+import anyio
 import pytest
 
 from pi_event_helpers import assistant_done
@@ -25,13 +25,9 @@ from tau_agent.loop import run_agent_loop
 from tau_agent.provider_events import AssistantErrorEvent
 from tau_agent.types import JSONValue
 from tau_ai import FakeProvider
+from tau_coding._tasks import cancellation_error
 
 pytestmark = pytest.mark.anyio
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 def _response(*calls: str) -> AssistantMessage:
@@ -160,7 +156,7 @@ async def test_finish_turn_order_context_and_signal(asynchronous: bool) -> None:
         return AgentTurnDecision(action="end")
 
     async def async_finish(turn, signal):  # noqa: ANN001, ANN202
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
         return finish(turn, signal)
 
     harness = AgentHarness(
@@ -347,11 +343,15 @@ async def test_cancellation_not_swallowed_by_terminating_result() -> None:
     assert events[-1].type == "agent_end"
 
 
-@pytest.mark.parametrize("exception", [RuntimeError, asyncio.CancelledError])
-async def test_callback_failure_propagates_and_harness_can_run_again(exception) -> None:  # noqa: ANN001
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_callback_failure_propagates_and_harness_can_run_again(cancel: bool) -> None:
+    exception = anyio.get_cancelled_exc_class() if cancel else RuntimeError
+
     async def finish(turn, signal):  # noqa: ANN001, ANN202
         del turn, signal
-        raise exception("Stop")
+        if cancel:
+            raise await cancellation_error()
+        raise RuntimeError("Stop")
 
     provider = _provider(_response(), _response())
     harness = AgentHarness(

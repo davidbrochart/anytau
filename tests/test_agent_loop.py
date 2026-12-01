@@ -1,7 +1,7 @@
-import asyncio
 from collections.abc import AsyncIterator, Mapping
 from itertools import chain, repeat
 
+import anyio
 import pytest
 
 import tau_agent.loop as loop_module
@@ -341,7 +341,7 @@ async def test_agent_loop_passes_call_id_signal_and_progress_to_tool() -> None:
         observed.append((tool_call_id, signal))
         assert on_update is not None
         on_update(AgentToolResult(content="working"))
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
         return AgentToolResult(content="done")
 
     call = ToolCall(id="call-1", name="work", arguments={})

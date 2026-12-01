@@ -14,7 +14,7 @@ Packages:
 - `tau_agent`: portable harness, loop, tools, messages, events, and sessions.
 - `tau_coding`: CLI application, resources, skills, extensions, commands, persistence, rendering, and TUI integration.
 
-Keep `tau_agent` independent of Typer, Rich, Textual, application resource locations, and provider-specific assumptions. Prefer typed data models, explicit async boundaries, deterministic fakes, and small abstractions.
+Keep `tau_agent` independent of Cyclopts, Rich, Textual, application resource locations, and provider-specific assumptions. Prefer typed data models, explicit async boundaries, deterministic fakes, and small abstractions.
 
 Dynamic provider contracts and composition belong to `tau_coding.extensions`.
 Every staged `ExtensionRuntime` owns a fresh source/generation/layer-aware

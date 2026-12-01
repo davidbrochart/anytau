@@ -2,7 +2,6 @@
 
 from pathlib import Path
 
-import typer
 from rich.console import Console
 from rich.text import Text
 
@@ -41,7 +40,7 @@ class TranscriptRenderer:
             nested = event.assistant_message_event
             if isinstance(nested, TextDeltaEvent):
                 self._assistant_started = True
-                typer.echo(nested.delta, nl=False)
+                print(nested.delta, end="", flush=True)
             return
         if isinstance(event, ToolExecutionStartEvent):
             self._newline()
@@ -100,7 +99,7 @@ class TranscriptRenderer:
 
     def _newline(self, *, final: bool = False) -> None:
         if self._assistant_started and not self._assistant_ended:
-            typer.echo()
+            print(flush=True)
             self._assistant_ended = True
         elif final and not self._assistant_started:
             self._assistant_ended = True

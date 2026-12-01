@@ -1,9 +1,9 @@
 """Deterministic provider-neutral local-backend contract tests."""
 
-import asyncio
-
+import anyio
 import pytest
 
+from tau_coding._tasks import await_task, start_task
 from tau_coding.extensions import (
     DynamicProvider,
     DynamicProviderRegistry,
@@ -24,11 +24,6 @@ from tau_coding.extensions import (
 )
 
 pytestmark = pytest.mark.anyio
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 def _provider(provider_id: str) -> DynamicProvider:
@@ -79,8 +74,8 @@ def _backend(
     )
 
 
-async def test_two_backends_have_different_structured_configuration_fields() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_two_backends_have_different_structured_configuration_fields(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source-a", _provider("provider-a"))
     providers.register("source-b", _provider("provider-b"))
@@ -149,8 +144,8 @@ async def test_two_backends_have_different_structured_configuration_fields() -> 
     assert "secret-b" not in repr(received[1][1])
 
 
-async def test_configuration_validation_is_transactional_and_secret_safe() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_configuration_validation_is_transactional_and_secret_safe(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source", _provider("provider"))
     committed: list[object] = []
@@ -187,8 +182,8 @@ async def test_configuration_validation_is_transactional_and_secret_safe() -> No
     assert len(committed) == 1
 
 
-async def test_failed_write_reports_orphan_without_partial_host_commit() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_failed_write_reports_orphan_without_partial_host_commit(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source", _provider("provider"))
     state = {"value": "old"}
@@ -216,17 +211,17 @@ async def test_failed_write_reports_orphan_without_partial_host_commit() -> None
     assert state["value"] == "old"
 
 
-async def test_cancelled_operation_does_not_publish_result() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_cancelled_operation_does_not_publish_result(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source", _provider("provider"))
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    entered = anyio.Event()
+    release = anyio.Event()
 
     async def refresh(context):
         entered.set()
         while not context.cancelled:
-            await asyncio.sleep(0)
+            await anyio.sleep(0)
         release.set()
         return LocalBackendStatus(
             state="ready",
@@ -242,23 +237,25 @@ async def test_cancelled_operation_does_not_publish_result() -> None:
         refresh=refresh,
     )
     registry.register("source", backend)
-    pending = asyncio.create_task(registry.refresh("backend"))
+    pending = start_task(task_group, registry.refresh("backend"))
     await entered.wait()
     assert registry.cancel("backend", "refresh") is True
-    result = await pending
+    result = await await_task(pending)
     assert result.cancelled is True
     assert result.backend_status is None
     assert release.is_set() is False
     await registry.aclose()
 
 
-async def test_replaced_source_is_stale_and_shadowed_source_cannot_reset_effective_layer() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_replaced_source_is_stale_and_shadowed_source_cannot_reset_effective_layer(
+    task_group,
+) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("first", _provider("provider"))
     providers.register("second", _provider("provider"))
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    entered = anyio.Event()
+    release = anyio.Event()
 
     async def refresh(context):
         entered.set()
@@ -286,11 +283,11 @@ async def test_replaced_source_is_stale_and_shadowed_source_cannot_reset_effecti
     # The second provider source shadows the first provider layer, so the
     # first backend remains inspectable but cannot be the effective use/reset.
     registry.register("first", first)
-    pending = asyncio.create_task(registry.refresh("shared"))
+    pending = start_task(task_group, registry.refresh("shared"))
     await entered.wait()
     registry.register("first", first)
     release.set()
-    stale = await pending
+    stale = await await_task(pending)
     assert stale.stale is True or stale.cancelled is True
     registry.register("second", second)
     all_views = registry.all_views("shared")
@@ -302,8 +299,8 @@ async def test_replaced_source_is_stale_and_shadowed_source_cannot_reset_effecti
     await registry.aclose()
 
 
-async def test_missing_provider_pair_is_rejected() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_missing_provider_pair_is_rejected(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     backend = _backend(
         "backend",
@@ -315,8 +312,8 @@ async def test_missing_provider_pair_is_rejected() -> None:
         registry.register("source", backend)
 
 
-async def test_optional_secret_may_be_omitted_without_invalidating_submission() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_optional_secret_may_be_omitted_without_invalidating_submission(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source", _provider("provider"))
     received: list[object] = []
@@ -342,8 +339,8 @@ async def test_optional_secret_may_be_omitted_without_invalidating_submission() 
     await registry.aclose()
 
 
-async def test_progress_and_transaction_results_redact_submitted_secrets() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_progress_and_transaction_results_redact_submitted_secrets(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source", _provider("provider"))
 
@@ -374,14 +371,14 @@ async def test_progress_and_transaction_results_redact_submitted_secrets() -> No
     await registry.aclose()
 
 
-async def test_registry_rejects_mismatched_provider_generation() -> None:
-    providers = DynamicProviderRegistry(generation_id="provider-generation")
+async def test_registry_rejects_mismatched_provider_generation(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="provider-generation", task_group=task_group)
     with pytest.raises(LocalBackendError, match="share a generation"):
         LocalBackendRegistry(providers, generation_id="other-generation")
 
 
-async def test_shadowed_source_cannot_reset_or_mutate_backend_state() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_shadowed_source_cannot_reset_or_mutate_backend_state(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("first", _provider("provider"))
     providers.register("second", _provider("provider"))
@@ -410,8 +407,8 @@ async def test_shadowed_source_cannot_reset_or_mutate_backend_state() -> None:
     await registry.aclose()
 
 
-async def test_optional_capabilities_return_structured_unavailable_results() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_optional_capabilities_return_structured_unavailable_results(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source", _provider("provider"))
     backend = _backend(
@@ -427,10 +424,10 @@ async def test_optional_capabilities_return_structured_unavailable_results() -> 
     await registry.aclose()
 
 
-async def test_confirmation_request_round_trips_through_the_host() -> None:
+async def test_confirmation_request_round_trips_through_the_host(task_group) -> None:
     from tau_coding.extensions import LocalConfirmationChoice, LocalConfirmationRequest
 
-    providers = DynamicProviderRegistry(generation_id="generation")
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source", _provider("provider"))
     confirmations: list[str | None] = []
@@ -513,8 +510,8 @@ async def test_confirmation_request_is_validated() -> None:
         )
 
 
-async def test_search_models_is_optional_bounded_and_source_bound() -> None:
-    providers = DynamicProviderRegistry(generation_id="generation")
+async def test_search_models_is_optional_bounded_and_source_bound(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="generation", task_group=task_group)
     registry = LocalBackendRegistry(providers, generation_id="generation")
     providers.register("source", _provider("provider"))
     queries: list[str] = []
@@ -554,7 +551,7 @@ async def test_search_models_is_optional_bounded_and_source_bound() -> None:
     assert result.backend_status.models[0].id == "owner/repository"
 
     without_search = LocalBackendRegistry(
-        DynamicProviderRegistry(generation_id="other"), generation_id="other"
+        DynamicProviderRegistry(generation_id="other", task_group=task_group), generation_id="other"
     )
     without_search._providers.register("source", _provider("provider"))
     without_search.register(

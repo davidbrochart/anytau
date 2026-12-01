@@ -1,7 +1,6 @@
 """Exercise actual terminal decoding, not just synthetic pilot key names."""
 
-import asyncio
-
+import anyio
 import pytest
 from anytext import events
 from anytext._xterm_parser import XTermParser
@@ -66,4 +65,4 @@ def test_option_arrows_move_prompt_by_word(left: str, right: str, select: bool) 
                 assert prompt.cursor_position == position
             assert prompt.selected_text == (" three" if select else "")
 
-    asyncio.run(run())
+    anyio.run(run)

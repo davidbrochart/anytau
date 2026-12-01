@@ -1,4 +1,3 @@
-import asyncio
 import gc
 import re
 import threading
@@ -12,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO
 
+import anyio
 import pytest
 from anytext import events
 from anytext.color import Color
@@ -36,7 +36,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from conftest import isolate_home
+from conftest import isolate_home, wait_for
 from tau_agent import (
     AgentEndEvent,
     AgentEvent,
@@ -58,6 +58,7 @@ from tau_agent import (
 )
 from tau_agent.messages import assistant_content
 from tau_agent.provider_events import TextDeltaEvent, ThinkingDeltaEvent, ThinkingEndEvent
+from tau_coding._tasks import await_task, start_task, task_done
 from tau_coding.catalog_loader import user_catalog_path
 from tau_coding.commands import CommandResult
 from tau_coding.credentials import FileCredentialStore, OAuthCredential
@@ -163,7 +164,7 @@ from tau_coding.tui.config import (
 from tau_coding.tui.local_backends import LocalBackendScreen, LocalConfirmScreen
 from tau_coding.tui.state import ChatItem, TuiState
 from tau_coding.tui.terminal_notification import TerminalNotificationController
-from tau_coding.tui.terminal_title import TerminalTitleController
+from tau_coding.tui.terminal_title import RUNNING_TITLE_FRAMES, TerminalTitleController
 from tau_coding.tui.widgets import (
     TRANSCRIPT_WINDOW_ITEMS,
     TRANSCRIPT_WINDOW_OVERSCAN_ITEMS,
@@ -3629,22 +3630,25 @@ async def test_tui_message_start_does_not_mount_empty_assistant_message() -> Non
 
 
 @pytest.mark.anyio
-async def test_transcript_markdown_stream_coalesces_fragments_between_flushes() -> None:
+async def test_transcript_markdown_stream_coalesces_fragments_between_flushes(task_group) -> None:
+    first_append = anyio.Event()
+
     class RecordingMarkdown:
         def __init__(self) -> None:
             self.appends: list[str] = []
 
         async def append(self, markdown: str) -> None:
             self.appends.append(markdown)
+            first_append.set()
 
     markdown = RecordingMarkdown()
-    stream = TranscriptMarkdownStream(markdown, interval=60)  # type: ignore[arg-type]
+    stream = TranscriptMarkdownStream(markdown, interval=60, task_group=task_group)  # type: ignore[arg-type]
 
     await stream.write("first ")
-    await asyncio.sleep(0)
+    await wait_for(first_append.wait(), timeout=1)
     for word in ("a ", "burst ", "of ", "tokens"):
         await stream.write(word)
-    await asyncio.sleep(0)
+    await anyio.sleep(0)
     # The first fragment shows at once; the rest wait out the interval.
     assert markdown.appends == ["first "]
 
@@ -3653,26 +3657,27 @@ async def test_transcript_markdown_stream_coalesces_fragments_between_flushes() 
 
 
 @pytest.mark.anyio
-async def test_transcript_markdown_stream_stop_lets_an_append_in_flight_finish() -> None:
-    release = asyncio.Event()
+async def test_transcript_markdown_stream_stop_lets_an_append_in_flight_finish(task_group) -> None:
+    started = anyio.Event()
+    release = anyio.Event()
     events: list[tuple[str, str]] = []
 
     class SlowMarkdown:
         async def append(self, markdown: str) -> None:
             events.append(("start", markdown))
+            started.set()
             await release.wait()
             events.append(("end", markdown))
 
-    stream = TranscriptMarkdownStream(SlowMarkdown(), interval=60)  # type: ignore[arg-type]
+    stream = TranscriptMarkdownStream(SlowMarkdown(), interval=60, task_group=task_group)  # type: ignore[arg-type]
     await stream.write("one ")
-    for _ in range(3):
-        await asyncio.sleep(0)
+    await wait_for(started.wait(), timeout=1)
     await stream.write("two")
-    stopping = asyncio.create_task(stream.stop())
+    stopping = start_task(task_group, stream.stop())
     for _ in range(3):
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
     release.set()
-    await stopping
+    await await_task(stopping)
 
     assert events == [("start", "one "), ("end", "one "), ("start", "two"), ("end", "two")]
 
@@ -3800,7 +3805,7 @@ async def test_tui_submit_prompt_optimistically_appends_user_message_without_ful
 
 
 @pytest.mark.anyio
-async def test_second_prompt_before_first_frame_queues_instead_of_cancelling() -> None:
+async def test_second_prompt_before_first_frame_queues_instead_of_cancelling(task_group) -> None:
     """A submission racing the reserved prompt must queue, not replace it."""
 
     class YieldingFakeSession(FakeSession):
@@ -3809,7 +3814,7 @@ async def test_second_prompt_before_first_frame_queues_instead_of_cancelling() -
         async def prompt(self, text: str, **kwargs: object) -> AsyncIterator[AgentEvent]:
             async for event in super().prompt(text, **kwargs):
                 yield event
-                await asyncio.sleep(0)
+                await anyio.sleep(0)
 
     session = YieldingFakeSession(
         events=[
@@ -3823,14 +3828,14 @@ async def test_second_prompt_before_first_frame_queues_instead_of_cancelling() -
     async with app.run_test(size=(120, 30)) as pilot:
         prompt = app.query_one("#prompt", PromptInput)
         prompt.text = "first"
-        first = asyncio.create_task(app._submit_prompt_from_editor(streaming_behavior="steer"))
+        first = start_task(task_group, app._submit_prompt_from_editor(streaming_behavior="steer"))
         while app._pending_prompt_run_id is None:
-            await asyncio.sleep(0)
+            await anyio.sleep(0)
         prompt.text = "second"
-        second = asyncio.create_task(app._submit_prompt_from_editor(streaming_behavior="steer"))
+        second = start_task(task_group, app._submit_prompt_from_editor(streaming_behavior="steer"))
 
         for _ in range(100):
-            if first.done() and second.done() and app._pending_prompt_run_id is None:
+            if task_done(first) and task_done(second) and app._pending_prompt_run_id is None:
                 break
             await pilot.pause()
         await pilot.pause()
@@ -5574,33 +5579,26 @@ async def test_submitted_prompt_is_painted_before_session_prompt_runs() -> None:
 
     session = PaintCheckingSession(events=[AgentStartEvent(), AgentEndEvent()])
     app = TauTuiApp(session)
-    # `App.run` installs Textual's eager task factory but `run_test` does not.
-    loop = asyncio.get_running_loop()
-    previous_task_factory = loop.get_task_factory()
-    loop.set_task_factory(asyncio.eager_task_factory)
-    try:
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            original_display = app._display
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        original_display = app._display
 
-            def counting_display(screen: Screen[object], renderable: object) -> None:
-                nonlocal frames
-                frames += 1
-                original_display(screen, renderable)  # type: ignore[arg-type]
+        def counting_display(screen: Screen[object], renderable: object) -> None:
+            nonlocal frames
+            frames += 1
+            original_display(screen, renderable)  # type: ignore[arg-type]
 
-            app._display = counting_display  # type: ignore[method-assign]
-            await app._submit_prompt("paint me first")
-            worker = app._prompt_worker
-            assert worker is not None
+        app._display = counting_display  # type: ignore[method-assign]
+        await app._submit_prompt("paint me first")
+        worker = app._prompt_worker
+        assert worker is not None
 
-            # Textual starts workers eagerly; the run must still wait for a paint.
-            assert frames_at_prompt_start == []
-            await worker.wait()
+        # Textual starts workers eagerly; the run must still wait for a paint.
+        assert frames_at_prompt_start == []
+        await worker.wait()
 
-            assert session.prompt_texts == ["paint me first"]
-            assert frames_at_prompt_start[0] >= 1
-    finally:
-        loop.set_task_factory(previous_task_factory)
+        assert session.prompt_texts == ["paint me first"]
+        assert frames_at_prompt_start[0] >= 1
 
 
 @pytest.mark.anyio
@@ -5625,7 +5623,7 @@ async def test_deferred_update_check_runs_after_mount_and_shows_notice() -> None
         for _ in range(50):
             if any(item.highlight == "update" for item in app.state.items):
                 break
-            await asyncio.sleep(0.01)
+            await anyio.sleep(0.01)
         await pilot.pause()
 
         assert check_threads and check_threads[0] != threading.main_thread().name
@@ -5681,12 +5679,7 @@ async def test_submitted_prompt_runs_under_real_app_run_loop() -> None:
 
     # `run_test` sets up app internals that `tau` never has; `run_async` is
     # the path the CLI uses.
-    loop = asyncio.get_running_loop()
-    previous_task_factory = loop.get_task_factory()
-    try:
-        await app.run_async(headless=True, auto_pilot=drive)
-    finally:
-        loop.set_task_factory(previous_task_factory)
+    await app.run_async(headless=True, auto_pilot=drive)
 
     assert worker_states == ["SUCCESS"]
     assert session.prompt_texts == ["real run loop"]
@@ -6055,13 +6048,13 @@ async def test_theme_picker_highlight_uses_theme_selection_palette(theme: TuiThe
 
 
 @pytest.mark.anyio
-async def test_extension_select_dialog_returns_choice() -> None:
+async def test_extension_select_dialog_returns_choice(task_group) -> None:
     app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
 
     async with app.run_test() as pilot:
         await pilot.pause()
         bridge = _TuiExtensionUiBridge(app)
-        task = asyncio.ensure_future(bridge.select("Pick", ["alpha", "beta"]))
+        task = start_task(task_group, bridge.select("Pick", ["alpha", "beta"]))
         await pilot.pause()
 
         assert isinstance(app.screen, ExtensionSelectScreen)
@@ -6069,56 +6062,56 @@ async def test_extension_select_dialog_returns_choice() -> None:
         # key presses, exercising the app-level Up/Down routing.
         await pilot.press("down")
         await pilot.press("enter")
-        result = await task
+        result = await await_task(task)
 
     assert result == "beta"
 
 
 @pytest.mark.anyio
-async def test_extension_select_dialog_escape_returns_none() -> None:
+async def test_extension_select_dialog_escape_returns_none(task_group) -> None:
     app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
 
     async with app.run_test() as pilot:
         await pilot.pause()
         bridge = _TuiExtensionUiBridge(app)
-        task = asyncio.ensure_future(bridge.select("Pick", ["alpha", "beta"]))
+        task = start_task(task_group, bridge.select("Pick", ["alpha", "beta"]))
         await pilot.pause()
         await pilot.press("escape")
-        result = await task
+        result = await await_task(task)
 
     assert result is None
 
 
 @pytest.mark.anyio
-async def test_extension_confirm_dialog_yes_and_cancel() -> None:
+async def test_extension_confirm_dialog_yes_and_cancel(task_group) -> None:
     app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
 
     async with app.run_test() as pilot:
         await pilot.pause()
         bridge = _TuiExtensionUiBridge(app)
 
-        yes_task = asyncio.ensure_future(bridge.confirm("Ship?", "to prod"))
+        yes_task = start_task(task_group, bridge.confirm("Ship?", "to prod"))
         await pilot.pause()
         assert isinstance(app.screen, ExtensionConfirmScreen)
         await pilot.press("enter")  # "Yes" is highlighted first
-        assert await yes_task is True
+        assert await await_task(yes_task) is True
 
-        no_task = asyncio.ensure_future(bridge.confirm("Ship?", "to prod"))
+        no_task = start_task(task_group, bridge.confirm("Ship?", "to prod"))
         await pilot.pause()
         assert isinstance(app.screen, ExtensionConfirmScreen)
         await pilot.press("down")  # arrow highlight to "No"
         await pilot.press("enter")
-        assert await no_task is False
+        assert await await_task(no_task) is False
 
-        cancel_task = asyncio.ensure_future(bridge.confirm("Ship?", "to prod"))
+        cancel_task = start_task(task_group, bridge.confirm("Ship?", "to prod"))
         await pilot.pause()
         await pilot.press("escape")
-        assert await cancel_task is False
+        assert await await_task(cancel_task) is False
 
 
 @pytest.mark.anyio
-async def test_local_modals_receive_app_level_arrow_navigation() -> None:
-    providers = DynamicProviderRegistry(generation_id="local-navigation")
+async def test_local_modals_receive_app_level_arrow_navigation(task_group) -> None:
+    providers = DynamicProviderRegistry(generation_id="local-navigation", task_group=task_group)
     providers.register(
         "source",
         DynamicProvider(
@@ -6209,34 +6202,34 @@ async def test_local_modals_receive_app_level_arrow_navigation() -> None:
 
 
 @pytest.mark.anyio
-async def test_extension_input_dialog_returns_text() -> None:
+async def test_extension_input_dialog_returns_text(task_group) -> None:
     app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
 
     async with app.run_test() as pilot:
         await pilot.pause()
         bridge = _TuiExtensionUiBridge(app)
-        task = asyncio.ensure_future(bridge.input("Name", "hint"))
+        task = start_task(task_group, bridge.input("Name", "hint"))
         await pilot.pause()
 
         assert isinstance(app.screen, ExtensionInputScreen)
         await pilot.press("h", "i")
         await pilot.press("enter")
-        result = await task
+        result = await await_task(task)
 
     assert result == "hi"
 
 
 @pytest.mark.anyio
-async def test_extension_input_dialog_escape_returns_none() -> None:
+async def test_extension_input_dialog_escape_returns_none(task_group) -> None:
     app = TauTuiApp(FakeSession())  # type: ignore[arg-type]
 
     async with app.run_test() as pilot:
         await pilot.pause()
         bridge = _TuiExtensionUiBridge(app)
-        task = asyncio.ensure_future(bridge.input("Name", "hint"))
+        task = start_task(task_group, bridge.input("Name", "hint"))
         await pilot.pause()
         await pilot.press("escape")
-        result = await task
+        result = await await_task(task)
 
     assert result is None
 
@@ -6492,7 +6485,7 @@ async def test_activity_animation_throttles_tool_timer_layout_work(
     async with app.run_test() as pilot:
         await pilot.pause()
         app.state.running = True
-        app._last_tool_timer_refresh_at = asyncio.get_running_loop().time()
+        app._last_tool_timer_refresh_at = anyio.current_time()
         monkeypatch.setattr(app, "call_later", lambda callback, *args: scheduled.append(callback))
 
         app._tick_activity()
@@ -6596,8 +6589,8 @@ async def test_tui_app_compact_command_accepts_no_instructions() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("blocked_command", ["/new", "/resume abc123"])
 async def test_tui_app_blocks_session_commands_while_compacting(blocked_command: str) -> None:
-    started = asyncio.Event()
-    finish = asyncio.Event()
+    started = anyio.Event()
+    finish = anyio.Event()
 
     class SlowCompactSession(FakeSession):
         async def compact(self, summary: str) -> str:
@@ -6624,7 +6617,7 @@ async def test_tui_app_blocks_session_commands_while_compacting(blocked_command:
         prompt = app.query_one("#prompt")
         prompt.value = "/compact Summary of earlier work."
         await pilot.press("enter")
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await wait_for(started.wait(), timeout=1)
 
         prompt.value = blocked_command
         await pilot.press("enter")
@@ -6698,8 +6691,8 @@ async def test_tui_app_blocks_compact_command_while_follow_up_is_queued() -> Non
 
 @pytest.mark.anyio
 async def test_tui_app_escape_cancels_active_compaction() -> None:
-    started = asyncio.Event()
-    finish = asyncio.Event()
+    started = anyio.Event()
+    finish = anyio.Event()
 
     class SlowCompactSession(FakeSession):
         async def compact(self, summary: str) -> str:
@@ -6726,7 +6719,7 @@ async def test_tui_app_escape_cancels_active_compaction() -> None:
         prompt = app.query_one("#prompt")
         prompt.value = "/compact Summary of earlier work."
         await pilot.press("enter")
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await wait_for(started.wait(), timeout=1)
 
         await pilot.press("escape")
         await pilot.pause()
@@ -6746,8 +6739,8 @@ async def test_tui_app_escape_cancels_active_compaction() -> None:
 
 @pytest.mark.anyio
 async def test_tui_app_shows_working_state_during_manual_compaction() -> None:
-    started = asyncio.Event()
-    finish = asyncio.Event()
+    started = anyio.Event()
+    finish = anyio.Event()
 
     class SlowCompactSession(FakeSession):
         async def compact(self, summary: str) -> str:
@@ -6767,7 +6760,7 @@ async def test_tui_app_shows_working_state_during_manual_compaction() -> None:
         indicator = app.query_one("#prompt-prefix", Static)
         prompt.value = "/compact Summary of earlier work."
         await pilot.press("enter")
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await wait_for(started.wait(), timeout=1)
         await pilot.pause()
 
         assert app._is_working() is True
@@ -6776,10 +6769,14 @@ async def test_tui_app_shows_working_state_during_manual_compaction() -> None:
         assert app._is_compaction_active() is True
         assert prompt._footer_mode == "running"
         assert indicator.render().plain != "τ"
-        assert titles[-1] == "\x1b]0;⠋ τ | build notes\x07"
+        running_titles = tuple(
+            f"\x1b]0;{frame} τ | build notes\x07" for frame in RUNNING_TITLE_FRAMES
+        )
+        assert titles[-1] in running_titles
+        current_frame = running_titles.index(titles[-1])
 
         app._tick_activity()
-        assert titles[-1] == "\x1b]0;⠙ τ | build notes\x07"
+        assert titles[-1] == running_titles[(current_frame + 1) % len(running_titles)]
 
         finish.set()
         await pilot.pause()
@@ -6822,8 +6819,8 @@ async def test_tui_app_clears_working_state_when_manual_compaction_fails() -> No
 
 @pytest.mark.anyio
 async def test_tui_app_clears_working_state_when_compaction_is_cancelled() -> None:
-    started = asyncio.Event()
-    finish = asyncio.Event()
+    started = anyio.Event()
+    finish = anyio.Event()
 
     class SlowCompactSession(FakeSession):
         async def compact(self, summary: str) -> str:
@@ -6839,7 +6836,7 @@ async def test_tui_app_clears_working_state_when_compaction_is_cancelled() -> No
         prompt = app.query_one("#prompt", PromptInput)
         prompt.value = "/compact Summary"
         await pilot.press("enter")
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await wait_for(started.wait(), timeout=1)
         await pilot.pause()
         assert app._is_working() is True
 
@@ -6855,9 +6852,9 @@ async def test_tui_app_keeps_working_state_when_recompacting_during_cancel_teard
     class GatedCompactSession(FakeSession):
         def __init__(self, messages=()) -> None:
             super().__init__(messages=messages)
-            self.started = (asyncio.Event(), asyncio.Event())
-            self.teardown_gate = asyncio.Event()
-            self.finish = asyncio.Event()
+            self.started = (anyio.Event(), anyio.Event())
+            self.teardown_gate = anyio.Event()
+            self.finish = anyio.Event()
             self.calls = 0
 
         async def compact(self, summary: str) -> str:
@@ -6867,9 +6864,10 @@ async def test_tui_app_keeps_working_state_when_recompacting_during_cancel_teard
             self.started[index].set()
             try:
                 await self.finish.wait()
-            except asyncio.CancelledError:
+            except anyio.get_cancelled_exc_class():
                 # Delay teardown so it lands after the next compaction started.
-                await self.teardown_gate.wait()
+                with anyio.fail_after(5, shield=True):
+                    await self.teardown_gate.wait()
                 raise
             return "Compacted 2 context entries."
 
@@ -6881,7 +6879,7 @@ async def test_tui_app_keeps_working_state_when_recompacting_during_cancel_teard
         prompt = app.query_one("#prompt", PromptInput)
         prompt.value = "/compact First summary"
         await pilot.press("enter")
-        await asyncio.wait_for(session.started[0].wait(), timeout=1)
+        await wait_for(session.started[0].wait(), timeout=1)
         await pilot.pause()
 
         await pilot.press("escape")
@@ -6889,7 +6887,7 @@ async def test_tui_app_keeps_working_state_when_recompacting_during_cancel_teard
 
         prompt.value = "/compact Second summary"
         await pilot.press("enter")
-        await asyncio.wait_for(session.started[1].wait(), timeout=1)
+        await wait_for(session.started[1].wait(), timeout=1)
         await pilot.pause()
         second_worker = app._compaction_worker
 
@@ -7088,7 +7086,7 @@ async def test_tui_app_resume_picker_loads_other_projects_in_background() -> Non
         assert screen.current_project_loaded is False
         assert screen.visible_records == ()
         assert "Loading sessions" in str(screen.query_one("#session-picker-help", Static).render())
-        assert await asyncio.to_thread(local_started.wait, 1)
+        assert await anyio.to_thread.run_sync(local_started.wait, 1)
 
         release_local.set()
         for _ in range(20):
@@ -7099,7 +7097,7 @@ async def test_tui_app_resume_picker_loads_other_projects_in_background() -> Non
         assert "Loading other projects" in str(
             screen.query_one("#session-picker-help", Static).render()
         )
-        assert await asyncio.to_thread(global_started.wait, 1)
+        assert await anyio.to_thread.run_sync(global_started.wait, 1)
 
         release_global.set()
         for _ in range(20):
@@ -8669,8 +8667,8 @@ async def test_tui_app_tree_picker_prefills_selected_user_message() -> None:
 
 @pytest.mark.anyio
 async def test_tui_app_tree_summary_clears_transcript_while_summarizing() -> None:
-    started = asyncio.Event()
-    finish = asyncio.Event()
+    started = anyio.Event()
+    finish = anyio.Event()
 
     class SlowSummarySession(FakeSession):
         async def branch_to_entry(
@@ -9642,12 +9640,12 @@ async def test_tui_login_saves_provider_key(
 async def test_tui_anthropic_subscription_alias_opens_oauth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    login_started = asyncio.Event()
+    login_started = anyio.Event()
 
     class FakeOAuthProvider:
         async def login(self, _callbacks: object) -> OAuthCredential:
             login_started.set()
-            await asyncio.Event().wait()
+            await anyio.Event().wait()
             raise AssertionError("unreachable")
 
     fake_provider = FakeOAuthProvider()
@@ -9685,7 +9683,7 @@ async def test_tui_login_openai_codex_saves_oauth_credentials(
     tmp_path: Path,
 ) -> None:
     isolate_home(monkeypatch, tmp_path)
-    credential_future = asyncio.get_running_loop().create_future()
+    credential_future: anyio.Future[OAuthCredential] = anyio.Future()
 
     async def fake_login_openai_codex(**_kwargs: object) -> OAuthCredential:
         return await credential_future
@@ -9701,13 +9699,11 @@ async def test_tui_login_openai_codex_saves_oauth_credentials(
         await pilot.pause()
 
         assert isinstance(app.screen, OAuthLoginScreen)
-        credential_future.set_result(
-            OAuthCredential(
-                access="access-token",
-                refresh="refresh-token",
-                expires=123456,
-                account_id="account-1",
-            )
+        credential_future.return_value = OAuthCredential(
+            access="access-token",
+            refresh="refresh-token",
+            expires=123456,
+            account_id="account-1",
         )
         await pilot.pause()
 
@@ -10279,14 +10275,14 @@ async def test_tui_closing_model_picker_cancels_its_refresh_without_chrome_rebui
     class PendingCatalogSession(FakeSession):
         def __init__(self) -> None:
             super().__init__()
-            self.started = asyncio.Event()
-            self.cancelled = asyncio.Event()
+            self.started = anyio.Event()
+            self.cancelled = anyio.Event()
 
         async def refresh_model_catalogs(self) -> None:
             self.started.set()
             try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
+                await anyio.Event().wait()
+            except anyio.get_cancelled_exc_class():
                 self.cancelled.set()
                 raise
 
@@ -10395,8 +10391,8 @@ async def test_tui_model_picker_shows_cached_choices_before_remote_refresh(comma
     class SlowCatalogSession(FakeSession):
         def __init__(self) -> None:
             super().__init__()
-            self.refresh_started = asyncio.Event()
-            self.finish_refresh = asyncio.Event()
+            self.refresh_started = anyio.Event()
+            self.finish_refresh = anyio.Event()
 
         async def refresh_model_catalogs(self) -> None:
             self.refresh_started.set()
@@ -10555,9 +10551,9 @@ async def test_tui_app_runs_terminal_command_without_context() -> None:
 
 @pytest.mark.anyio
 async def test_tui_app_terminal_command_does_not_cancel_active_agent() -> None:
-    started = asyncio.Event()
-    release = asyncio.Event()
-    completed = asyncio.Event()
+    started = anyio.Event()
+    release = anyio.Event()
+    completed = anyio.Event()
 
     class RunningSession(FakeSession):
         async def prompt(
@@ -10599,11 +10595,13 @@ async def test_tui_app_terminal_command_does_not_cancel_active_agent() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("add_to_context", [True, False])
-async def test_tui_app_renders_terminal_command_while_running(add_to_context: bool) -> None:
+async def test_tui_app_renders_terminal_command_while_running(
+    task_group, add_to_context: bool
+) -> None:
     session = FakeSession()
     app = TauTuiApp(session)
-    started = asyncio.Event()
-    release = asyncio.Event()
+    started = anyio.Event()
+    release = anyio.Event()
 
     async def fake_run_terminal_command(
         command: str,
@@ -10623,8 +10621,8 @@ async def test_tui_app_renders_terminal_command_while_running(add_to_context: bo
     session.run_terminal_command = fake_run_terminal_command  # type: ignore[method-assign]
 
     async with app.run_test() as pilot:
-        task = asyncio.create_task(
-            app._run_terminal_command("sleep 1", add_to_context=add_to_context)
+        task = start_task(
+            task_group, app._run_terminal_command("sleep 1", add_to_context=add_to_context)
         )
         await started.wait()
         await pilot.pause()
@@ -10635,7 +10633,7 @@ async def test_tui_app_renders_terminal_command_while_running(add_to_context: bo
         assert app.state.items[-1].always_show_tool_result is True
 
         release.set()
-        await task
+        await await_task(task)
 
     context_label = "added to context" if add_to_context else "not added to context"
     assert app.state.items[-1].tool_result_text == f"✓ bash · {context_label}\nfinished"
@@ -13060,7 +13058,7 @@ async def test_component_main_view_superseded_resolves_first_wait_with_none() ->
 
 
 @pytest.mark.anyio
-async def test_component_main_view_rebind_resolves_pending_wait_with_none() -> None:
+async def test_component_main_view_rebind_resolves_pending_wait_with_none(task_group) -> None:
     app = TauTuiApp(FakeSession())
 
     async with app.run_test(size=(100, 30)) as pilot:
@@ -13071,15 +13069,15 @@ async def test_component_main_view_rebind_resolves_pending_wait_with_none() -> N
         await pilot.pause()
 
         # Start awaiting before the teardown so a leaked future would hang here.
-        waiter = asyncio.ensure_future(handle.wait())
+        waiter = start_task(task_group, handle.wait())
         await pilot.pause()
-        assert not waiter.done()
+        assert not task_done(waiter)
 
         app._clear_extension_components()
         await pilot.pause()
 
         assert not handle.is_open
-        assert await asyncio.wait_for(waiter, timeout=1.0) is None
+        assert await wait_for(waiter, timeout=1.0) is None
 
 
 @pytest.mark.anyio
@@ -13196,7 +13194,7 @@ async def test_component_key_interceptor_preempts_priority_binding() -> None:
 
 
 @pytest.mark.anyio
-async def test_component_key_interceptor_skipped_while_modal_open() -> None:
+async def test_component_key_interceptor_skipped_while_modal_open(task_group) -> None:
     """Interceptors see main-screen keys only; a modal on top is never intercepted."""
     app = TauTuiApp(FakeSession())
 
@@ -13209,7 +13207,7 @@ async def test_component_key_interceptor_skipped_while_modal_open() -> None:
         # could never be dismissed.
         bridge.register_key_interceptor(lambda event, text: (seen.append(event.key), True)[1])
 
-        confirm_task = asyncio.ensure_future(bridge.confirm("Ship?", "to prod"))
+        confirm_task = start_task(task_group, bridge.confirm("Ship?", "to prod"))
         await pilot.pause()
         assert isinstance(app.screen, ExtensionConfirmScreen)
 
@@ -13220,7 +13218,7 @@ async def test_component_key_interceptor_skipped_while_modal_open() -> None:
 
         # And the modal still handles its own keys (escape dismisses -> False).
         await pilot.press("escape")
-        assert await confirm_task is False
+        assert await await_task(confirm_task) is False
         assert "escape" not in seen
 
 
@@ -13329,7 +13327,7 @@ async def test_component_mount_crash_is_quarantined() -> None:
         # pending message never drains (pilot.pause would time out); sleep to
         # let _handle_exception run instead. The app must stay alive and the
         # widget must be untracked and made inert.
-        await asyncio.sleep(0.3)
+        await anyio.sleep(0.3)
 
         assert app.is_running
         assert "crash" not in app._extension_slot_widgets
@@ -13338,7 +13336,7 @@ async def test_component_mount_crash_is_quarantined() -> None:
 
 
 @pytest.mark.anyio
-async def test_component_bridge_clear_components_tears_down_extension_ui() -> None:
+async def test_component_bridge_clear_components_tears_down_extension_ui(task_group) -> None:
     # clear_components is the teardown seam the runtime drives on /reload and
     # session rebinds (resume/new): every slot widget, the main view (with its
     # pending wait() resolved), and all key interceptors must go.
@@ -13355,7 +13353,7 @@ async def test_component_bridge_clear_components_tears_down_extension_ui() -> No
         assert app._extension_slot_widgets
         assert app._extension_key_interceptors
         assert handle.is_open
-        waiter = asyncio.ensure_future(handle.wait())
+        waiter = start_task(task_group, handle.wait())
 
         bridge.clear_components()
         await pilot.pause()
@@ -13365,7 +13363,7 @@ async def test_component_bridge_clear_components_tears_down_extension_ui() -> No
         assert app._extension_key_interceptors == []
         assert app._extension_main_view is None
         assert not handle.is_open
-        assert await waiter is None
+        assert await await_task(waiter) is None
         assert app.query_one("#transcript", TranscriptView).display
         assert not app.query("#ext-bridge-clear")
         assert not app.query("#ext-bridge-view")

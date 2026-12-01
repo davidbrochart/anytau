@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import gc
 import os
@@ -11,7 +10,7 @@ import tempfile
 import threading
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, auto
@@ -21,14 +20,18 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Literal, Protocol, TypeVar, cast
 
+import anyio
+from anyio.abc import TaskGroup
 from anytext import constants as textual_constants
 from anytext import events, on
-from anytext.app import App, ComposeResult
+from anytext.app import App, AutopilotCallbackType, ComposeResult
 from anytext.binding import Binding, BindingsMap
 from anytext.containers import Container, Horizontal, Vertical, VerticalScroll
 from anytext.css.query import NoMatches
 from anytext.driver import Driver
 from anytext.events import Key, Resize
+from anytext.message import Message
+from anytext.pilot import Pilot
 from anytext.screen import ModalScreen
 from anytext.strip import Strip
 from anytext.timer import Timer
@@ -76,6 +79,7 @@ from tau_agent.provider_events import (
 )
 from tau_agent.tools import AgentTool
 from tau_agent.types import JSONValue
+from tau_coding._tasks import start_task, task_scope, with_task_group
 from tau_coding.catalog_loader import save_user_catalog_entries
 from tau_coding.commands import (
     LOGIN_PROVIDER_ALIASES,
@@ -423,38 +427,25 @@ class _TuiExtensionUiBridge:
         default: _DialogResult,
         timeout: float | None,
     ) -> _DialogResult:
-        """Push a modal and await its dismissal via a callback-resolved future.
+        """Push a modal and await its dismissal, with an optional timeout."""
+        result: anyio.Future[_DialogResult] = anyio.Future()
 
-        Uses ``push_screen(screen, callback)`` + an ``asyncio.Future`` rather
-        than ``push_screen_wait`` (which requires a Textual worker context);
-        this pattern works from any coroutine on the app's event loop,
-        including a task spawned by a sync ``/command`` handler. On ``timeout``
-        (seconds) the dialog auto-dismisses and the no-op ``default`` returns.
-        """
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[_DialogResult] = loop.create_future()
+        def resolve(value: _DialogResult | None) -> None:
+            if result.status is anyio.Future.Status.PENDING:
+                result.return_value = default if value is None else value
 
-        def _resolve(result: _DialogResult | None) -> None:
-            # Textual passes None when a screen is dismissed with no value;
-            # map that (and any explicit cancel) to the no-op default.
-            if not future.done():
-                future.set_result(default if result is None else result)
-
-        self._app.push_screen(screen, _resolve)
-        if timeout is None:
-            return await future
+        self._app.push_screen(screen, resolve)
         try:
-            return await asyncio.wait_for(future, timeout)
-        except TimeoutError:
-            # `Screen.dismiss` only works while the dialog is the top screen.
-            # Known limitation: if another screen was pushed on top before the
-            # timeout fired, the stale dialog stays on the stack (its future
-            # result is discarded by `_resolve` racing `future.done()`) until
-            # the covering screen closes and the user dismisses it manually.
-            if screen.is_current:
-                with suppress(Exception):
-                    screen.dismiss(default)
-            return default
+            with anyio.move_on_after(timeout):
+                return await result
+        finally:
+            result.cancel()
+
+        # Dismiss only if another screen hasn't covered the dialog.
+        if screen.is_current:
+            with suppress(Exception):
+                screen.dismiss(default)
+        return default
 
 
 class _MainViewHandle:
@@ -468,13 +459,13 @@ class _MainViewHandle:
     :meth:`_resolve`, so an awaiting extension task never hangs.
     """
 
-    def __init__(self, app: TauTuiApp, result: asyncio.Future[object | None]) -> None:
+    def __init__(self, app: TauTuiApp) -> None:
         self._app = app
         self._open = True
         self.widget: Widget | None = None
         # Created on the app's event loop at open time; resolved exactly once by
         # the first teardown (close/clear/quarantine/supersede) to wake wait().
-        self._result = result
+        self._result: anyio.Future[object | None] = anyio.Future()
 
     def close(self, result: object | None = None) -> None:
         """Close the view, resolving ``wait()`` with ``result`` (safe to repeat)."""
@@ -486,8 +477,8 @@ class _MainViewHandle:
 
     def _resolve(self, result: object | None) -> None:
         """Resolve the pending ``wait()`` future once; later calls are no-ops."""
-        if not self._result.done():
-            self._result.set_result(result)
+        if self._result.status is anyio.Future.Status.PENDING:
+            self._result.return_value = result
 
     async def wait(self) -> object | None:
         """Await teardown and return the ``close`` result (``None`` if cleared)."""
@@ -1619,7 +1610,7 @@ class SidebarFileEditor(Vertical):
     async def _save(self) -> None:
         source = self.query_one("#sidebar-file-editor-input", TextArea).text
         try:
-            snapshot = await asyncio.to_thread(
+            snapshot = await anyio.to_thread.run_sync(
                 _atomic_write_sidebar_file,
                 self.path,
                 source,
@@ -3621,7 +3612,7 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
         self.provider = provider
         self.theme = theme
         self._login = login
-        self._manual_code_future: asyncio.Future[str] | None = None
+        self._manual_code_future: anyio.Future[str] | None = None
         self._manual_code_value: str | None = None
         self._prompt_allows_empty = False
 
@@ -3658,6 +3649,8 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
                     on_manual_code_input=self._manual_code_input,
                 )
             )
+        except anyio.FutureCancelled:
+            return
         except Exception as exc:  # noqa: BLE001 - surface OAuth failures in the TUI
             self.query_one("#login-help", Static).update(f"OAuth failed: {exc}")
             return
@@ -3711,8 +3704,7 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
     async def _manual_code_input(self) -> str:
         if self._manual_code_value is not None:
             return self._manual_code_value
-        loop = asyncio.get_running_loop()
-        self._manual_code_future = loop.create_future()
+        self._manual_code_future = anyio.Future()
         try:
             return await self._manual_code_future
         finally:
@@ -3727,8 +3719,11 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
         if not value and not self._prompt_allows_empty:
             return
         self._manual_code_value = value
-        if self._manual_code_future is not None and not self._manual_code_future.done():
-            self._manual_code_future.set_result(value)
+        if (
+            self._manual_code_future is not None
+            and self._manual_code_future.status is anyio.Future.Status.PENDING
+        ):
+            self._manual_code_future.return_value = value
 
     def action_back(self) -> None:
         """Return to the login method picker without saving credentials."""
@@ -3741,7 +3736,10 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
         self.dismiss(None)
 
     def _cancel_manual_code_input(self) -> None:
-        if self._manual_code_future is not None and not self._manual_code_future.done():
+        if (
+            self._manual_code_future is not None
+            and self._manual_code_future.status is anyio.Future.Status.PENDING
+        ):
             self._manual_code_future.cancel()
 
 
@@ -4611,6 +4609,59 @@ class TauTuiApp(App[None]):
     """
     BINDINGS: ClassVar[list[BindingEntry]] = []
 
+    task_group: TaskGroup | None
+
+    async def run_async(
+        self,
+        *,
+        headless: bool = False,
+        inline: bool = False,
+        inline_no_clear: bool = False,
+        mouse: bool = True,
+        size: tuple[int, int] | None = None,
+        auto_pilot: AutopilotCallbackType | None = None,
+    ) -> None:
+        async with self._background_task_scope():
+            await super().run_async(
+                headless=headless,
+                inline=inline,
+                inline_no_clear=inline_no_clear,
+                mouse=mouse,
+                size=size,
+                auto_pilot=auto_pilot,
+            )
+
+    @asynccontextmanager
+    async def run_test(
+        self,
+        *,
+        headless: bool = True,
+        size: tuple[int, int] | None = (80, 24),
+        tooltips: bool = False,
+        notifications: bool = False,
+        message_hook: Callable[[Message], None] | None = None,
+    ) -> AsyncIterator[Pilot[None]]:
+        async with (
+            self._background_task_scope(),
+            super().run_test(
+                headless=headless,
+                size=size,
+                tooltips=tooltips,
+                notifications=notifications,
+                message_hook=message_hook,
+            ) as pilot,
+        ):
+            yield pilot
+
+    @asynccontextmanager
+    async def _background_task_scope(self) -> AsyncIterator[None]:
+        async with task_scope() as group:
+            self.task_group = group
+            try:
+                yield
+            finally:
+                self.task_group = None
+
     def __init__(
         self,
         session: CodingSession,
@@ -4636,6 +4687,7 @@ class TauTuiApp(App[None]):
         # reset with every app instance and never participates in tui.json.
         self._sidebar_visibility_override: bool | None = None
         super().__init__(driver_class=driver_class, capture_output=capture_output)
+        self.task_group = None
         self._register_tau_textual_themes()
         # Assign the resolved theme's name: it is always registered, while the
         # raw settings value may name a custom theme that failed to load. The
@@ -4674,17 +4726,16 @@ class TauTuiApp(App[None]):
         self._extension_slot_widgets: dict[str, Widget] = {}
         self._extension_slot_mounted: dict[str, Widget] = {}
         self._extension_slot_slot_ids: dict[str, str] = {}
-        self._extension_slot_locks: dict[str, asyncio.Lock] = {}
+        self._extension_slot_locks: dict[str, anyio.Lock] = {}
         self._extension_key_interceptors: list[KeyInterceptor] = []
         self._extension_sidebar_contributions: dict[tuple[str, str], _SidebarContribution] = {}
         self._extension_sidebar_widgets: dict[tuple[str, str], Widget] = {}
         self._extension_sidebar_mounted: dict[tuple[str, str], Widget] = {}
-        self._extension_sidebar_lock = asyncio.Lock()
+        self._extension_sidebar_lock = anyio.Lock()
         self._extension_sidebar_theme: TuiTheme | None = None
         self._extension_main_view: _MainViewHandle | None = None
         self._extension_main_view_mounted: Widget | None = None
-        self._extension_main_view_lock = asyncio.Lock()
-        self._extension_swap_tasks: set[asyncio.Task[None]] = set()
+        self._extension_main_view_lock = anyio.Lock()
         self._extension_component_failures_reported: set[str] = set()
         self._connect_extension_runtime(session)
         self._prompt_worker: Worker[None] | None = None
@@ -4693,7 +4744,7 @@ class TauTuiApp(App[None]):
         # arriving in that window must queue instead of replacing the reserved
         # exclusive worker, which would cancel the prompt before it ever runs.
         self._pending_prompt_run_id: int | None = None
-        self._pending_prompt_started = asyncio.Event()
+        self._pending_prompt_started = anyio.Event()
         self._compaction_worker: Worker[None] | None = None
         self._compacting = False
         self._compaction_run_id = 0
@@ -5325,7 +5376,7 @@ class TauTuiApp(App[None]):
             self.state.add_item("status", "Compacting session…")
             self._refresh()
             compact_message = await self.session.compact(summary)
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             return
         except Exception as exc:  # noqa: BLE001 - surface command failures in the TUI
             self._notify(f"Error: {exc}", severity="error")
@@ -5360,7 +5411,7 @@ class TauTuiApp(App[None]):
         # one renders its optimistic row or waits for its first frame must
         # queue instead of replacing the reserved exclusive worker, which
         # would cancel the prompt before it ever reaches the session.
-        started = asyncio.Event()
+        started = anyio.Event()
         self._pending_prompt_run_id = run_id
         self._pending_prompt_started = started
         try:
@@ -5397,7 +5448,7 @@ class TauTuiApp(App[None]):
         text: str,
         run_id: int,
         *,
-        started: asyncio.Event,
+        started: anyio.Event,
         source: Literal["interactive", "extension"],
         custom_type: str | None,
         details: dict[str, JSONValue] | None,
@@ -5409,10 +5460,10 @@ class TauTuiApp(App[None]):
         # (`App.wait_for_refresh` cannot be used: it requires `App._task`,
         # which only `run_test` sets.)
         try:
-            refreshed = asyncio.Event()
+            refreshed = anyio.Event()
             if self.call_after_refresh(refreshed.set):
                 await refreshed.wait()
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             # The run never started, so its optimistic row has no confirming
             # event coming; release submitters and drop the reservation.
             if self._pending_prompt_run_id == run_id:
@@ -5607,20 +5658,12 @@ class TauTuiApp(App[None]):
         return False
 
     def _schedule_extension_swap(self, coro: Coroutine[object, object, None]) -> None:
-        """Run a slot/main-view reconcile coroutine on the app loop.
-
-        The task is retained until it finishes so it cannot be garbage-collected
-        mid-flight (asyncio only holds a weak reference). If there is no running
-        loop (only possible outside a live TUI), the coroutine is closed rather
-        than left un-awaited.
-        """
+        """Run a slot or main-view reconcile coroutine in the app task group."""
         try:
-            task = asyncio.ensure_future(coro)
+            start_task(self.task_group, coro)
         except RuntimeError:  # no running loop — not a live TUI
             coro.close()
             return
-        self._extension_swap_tasks.add(task)
-        task.add_done_callback(self._extension_swap_tasks.discard)
 
     @staticmethod
     def _string_slot_widget(lines: Sequence[str]) -> Static:
@@ -5688,7 +5731,7 @@ class TauTuiApp(App[None]):
         calls collapses to "last writer wins": the first continuation removes the
         stale mount, later ones find the target already satisfied and no-op.
         """
-        lock = self._extension_slot_locks.setdefault(key, asyncio.Lock())
+        lock = self._extension_slot_locks.setdefault(key, anyio.Lock())
         async with lock:
             target = self._extension_slot_widgets.get(key)
             mounted = self._extension_slot_mounted.get(key)
@@ -5703,7 +5746,20 @@ class TauTuiApp(App[None]):
                 return
             slot_id = self._extension_slot_slot_ids.get(key, "below-prompt-slot")
             try:
-                self.query_one(f"#{slot_id}", Container).mount(target)
+                siblings = iter(self._extension_slot_widgets)
+                for sibling in siblings:
+                    if sibling == key:
+                        break
+                before = next(
+                    (
+                        self._extension_slot_mounted[sibling]
+                        for sibling in siblings
+                        if self._extension_slot_slot_ids.get(sibling) == slot_id
+                        and sibling in self._extension_slot_mounted
+                    ),
+                    None,
+                )
+                self.query_one(f"#{slot_id}", Container).mount(target, before=before)
             except Exception as exc:  # noqa: BLE001 - isolation boundary
                 if self._extension_slot_widgets.get(key) is target:
                     self._extension_slot_widgets.pop(key, None)
@@ -5894,7 +5950,7 @@ class TauTuiApp(App[None]):
         slot. ``is_open`` reports the *intended* state: the new handle is open
         the instant it is returned even though its widget mounts a tick later.
         """
-        handle = _MainViewHandle(self, asyncio.get_event_loop().create_future())
+        handle = _MainViewHandle(self)
         try:
             widget = factory(handle, self.tui_settings.resolved_theme)
         except Exception as exc:  # noqa: BLE001 - isolation boundary
@@ -6304,7 +6360,7 @@ class TauTuiApp(App[None]):
         source: Literal["interactive", "extension"] = "interactive",
         custom_type: str | None = None,
         details: dict[str, JSONValue] | None = None,
-        on_started: asyncio.Event | None = None,
+        on_started: anyio.Event | None = None,
     ) -> None:
         """Run one prompt and stream session events into the TUI state."""
         active_run_id = self._prompt_run_id if run_id is None else run_id
@@ -6779,7 +6835,7 @@ class TauTuiApp(App[None]):
     async def _refresh_open_session_picker(self, picker: SessionPickerScreen) -> None:
         """Load session indexes without blocking Textual's event loop."""
         try:
-            local_records = await asyncio.to_thread(_local_session_records, self.session)
+            local_records = await anyio.to_thread.run_sync(_local_session_records, self.session)
         except Exception as exc:  # noqa: BLE001 - still attempt the global index
             if self.screen is picker:
                 self._notify(f"Could not load current project sessions: {exc}", severity="warning")
@@ -6789,8 +6845,10 @@ class TauTuiApp(App[None]):
             picker.update_records(local_records, loading_other_projects=True)
 
         try:
-            records = await asyncio.to_thread(_session_records, self.session)
-            archived_records = await asyncio.to_thread(_archived_session_records, self.session)
+            records = await anyio.to_thread.run_sync(_session_records, self.session)
+            archived_records = await anyio.to_thread.run_sync(
+                _archived_session_records, self.session
+            )
         except Exception as exc:  # noqa: BLE001 - keep local sessions usable
             if self.screen is picker:
                 picker.finish_loading()
@@ -6804,7 +6862,7 @@ class TauTuiApp(App[None]):
         if self.screen is not picker:
             return False
         while not picker.is_mounted:
-            await asyncio.sleep(0)
+            await anyio.lowlevel.checkpoint()
             if self.screen is not picker:
                 return False
         return True
@@ -6965,7 +7023,7 @@ class TauTuiApp(App[None]):
             self._notify("This session manager does not support archiving.", severity="warning")
             return
         try:
-            archived = await asyncio.to_thread(archive, record.id)
+            archived = await anyio.to_thread.run_sync(archive, record.id)
         except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
             self._notify(f"Could not archive session: {exc}", severity="error")
             return
@@ -6981,7 +7039,7 @@ class TauTuiApp(App[None]):
             self._notify("This session manager does not support archiving.", severity="warning")
             return
         try:
-            archived = await asyncio.to_thread(archive, cwd)
+            archived = await anyio.to_thread.run_sync(archive, cwd)
         except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
             self._notify(f"Could not archive project: {exc}", severity="error")
             return
@@ -6999,7 +7057,7 @@ class TauTuiApp(App[None]):
             self._notify("This session manager does not support restoring.", severity="warning")
             return
         try:
-            restored = await asyncio.to_thread(unarchive, record.id)
+            restored = await anyio.to_thread.run_sync(unarchive, record.id)
         except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
             self._notify(f"Could not restore session: {exc}", severity="error")
             return
@@ -7015,7 +7073,7 @@ class TauTuiApp(App[None]):
             self._notify("This session manager does not support restoring.", severity="warning")
             return
         try:
-            restored = await asyncio.to_thread(unarchive, cwd)
+            restored = await anyio.to_thread.run_sync(unarchive, cwd)
         except Exception as exc:  # noqa: BLE001 - surface filesystem failures in the TUI
             self._notify(f"Could not restore project: {exc}", severity="error")
             return
@@ -7793,7 +7851,7 @@ class TauTuiApp(App[None]):
         self._activity_frame += 1
         self._apply_activity_indicator()
         self._sync_terminal_title()
-        now = asyncio.get_running_loop().time()
+        now = anyio.current_time()
         if now - self._last_tool_timer_refresh_at >= 1.0:
             self._last_tool_timer_refresh_at = now
             self.call_later(self._refresh_pending_tool_timer)
@@ -8259,21 +8317,17 @@ def _session_option(record: SessionCompletionRecord) -> CompletionOption:
 
 
 async def _run_in_daemon_thread[T](function: Callable[[], T]) -> T:
-    """Run blocking work in a daemon thread so quitting never waits for it.
-
-    `asyncio.to_thread` would make interpreter shutdown join the worker,
-    holding an early quit until a slow network request times out.
-    """
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future[T] = loop.create_future()
+    """Run blocking work in a daemon thread so quitting never waits for it."""
+    token = anyio.lowlevel.current_token()
+    future: anyio.Future[T] = anyio.Future()
 
     def resolve(result: T | None, error: BaseException | None) -> None:
-        if future.done():
+        if future.status is not anyio.Future.Status.PENDING:
             return
         if error is not None:
-            future.set_exception(error)
+            future.exception = error
         else:
-            future.set_result(cast(T, result))
+            future.return_value = cast(T, result)
 
     def run() -> None:
         result: T | None = None
@@ -8283,10 +8337,13 @@ async def _run_in_daemon_thread[T](function: Callable[[], T]) -> T:
         except BaseException as exc:  # noqa: BLE001 - re-raised in the awaiting task
             error = exc
         with suppress(RuntimeError):  # the event loop closed while this ran
-            loop.call_soon_threadsafe(resolve, result, error)
+            anyio.from_thread.run_sync(resolve, result, error, token=token)
 
     threading.Thread(target=run, name="tau-background-check", daemon=True).start()
-    return await future
+    await future.wait()
+    if (error := future.exception) is not None:
+        raise error
+    return future.return_value
 
 
 def _short_path(path: Path) -> str:
@@ -8933,7 +8990,9 @@ def _startup_inference_provider_mode(
     return "fixed" if _startup_inference_provider(selection, None) is not None else "automatic"
 
 
+@with_task_group
 async def run_tui_app(
+    task_group: TaskGroup,
     *,
     model: str | None,
     cwd: Path,
@@ -9082,6 +9141,7 @@ async def run_tui_app(
 
         prepared = await prepare_coding_session(
             CodingSessionConfig(
+                task_group=task_group,
                 provider=initial_provider,
                 model=record.model or selected_model,
                 cwd=record.cwd,

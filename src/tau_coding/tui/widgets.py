@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import time
 from collections.abc import Sequence
@@ -12,6 +11,8 @@ from pathlib import Path
 from subprocess import TimeoutExpired, run
 from typing import Any, ClassVar, Literal, Protocol
 
+import anyio
+from anyio.abc import TaskGroup
 from anytext.color import Color as TextualColor
 from anytext.containers import Container, Horizontal, Vertical, VerticalScroll
 from anytext.content import Content, Span
@@ -39,6 +40,7 @@ from rich.text import Text
 from rich.theme import Theme
 
 from tau_agent.tools import AgentTool, ToolCall
+from tau_coding._tasks import await_task, start_task
 from tau_coding.context_window import estimate_text_tokens
 from tau_coding.prompt_templates import PromptTemplate
 from tau_coding.session_stats import SessionStats
@@ -830,13 +832,14 @@ class TranscriptMarkdownStream:
     The first fragment is appended immediately.
     """
 
-    def __init__(self, markdown: TextualMarkdown, *, interval: float) -> None:
+    def __init__(
+        self, markdown: TextualMarkdown, *, interval: float, task_group: TaskGroup | None
+    ) -> None:
         self._markdown = markdown
         self._interval = interval
         self._pending: list[str] = []
-        self._wake = asyncio.Event()
-        self._appending: asyncio.Future[None] | None = None
-        self._task = asyncio.create_task(self._run())
+        self._wake = anyio.Event()
+        self._task = start_task(task_group, self._run())
 
     async def write(self, fragment: str) -> None:
         """Queue a fragment for the next flush."""
@@ -847,14 +850,12 @@ class TranscriptMarkdownStream:
     async def stop(self) -> None:
         """Stop the flush loop and append anything still queued."""
         self._task.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._task
-        # Markdown.append reads its parse position before taking its lock, so an
-        # append still in flight must finish before the final one starts.
-        if self._appending is not None:
-            await self._appending
-        if self._pending:
-            await self._markdown.append(self._take_pending())
+        with anyio.CancelScope(shield=True):
+            with suppress(anyio.get_cancelled_exc_class()):
+                await await_task(self._task)
+            # Finish the in-flight append before starting the final one.
+            if self._pending:
+                await self._markdown.append(self._take_pending())
 
     def _take_pending(self) -> str:
         text = "".join(self._pending)
@@ -864,10 +865,10 @@ class TranscriptMarkdownStream:
     async def _run(self) -> None:
         while True:
             await self._wake.wait()
-            self._wake.clear()
-            self._appending = asyncio.ensure_future(self._markdown.append(self._take_pending()))
-            await asyncio.shield(self._appending)
-            await asyncio.sleep(self._interval)
+            self._wake = anyio.Event()
+            with anyio.CancelScope(shield=True):
+                await self._markdown.append(self._take_pending())
+            await anyio.sleep(self._interval)
 
 
 class StreamingTranscriptMessageWidget(ThemedMarkdownWidget):
@@ -921,7 +922,11 @@ class StreamingTranscriptMessageWidget(ThemedMarkdownWidget):
     @property
     def stream(self) -> TranscriptMarkdownStream:
         if self._stream is None:
-            self._stream = TranscriptMarkdownStream(self, interval=STREAM_FLUSH_INTERVAL_SECONDS)
+            self._stream = TranscriptMarkdownStream(
+                self,
+                interval=STREAM_FLUSH_INTERVAL_SECONDS,
+                task_group=getattr(self.app, "task_group", None),
+            )
         return self._stream
 
     async def append_fragment(self, fragment: str) -> None:
