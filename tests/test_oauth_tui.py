@@ -1,9 +1,9 @@
 import asyncio
 
 import pytest
-from textual.app import App
-from textual.geometry import Region
-from textual.widgets import Input, Static
+from anytext.app import App
+from anytext.geometry import Region
+from anytext.widgets import Input, Static
 
 from tau_coding.oauth_types import OAuthAuthInfo, OAuthDeviceCodeInfo, OAuthPrompt
 from tau_coding.provider_catalog import builtin_provider_entry
@@ -133,7 +133,7 @@ async def test_oauth_screen_accepts_blank_provider_prompt() -> None:
     screen.compose()
 
     # Exercise the prompt/input handshake inside a minimal Textual app context.
-    from textual.app import App
+    from anytext.app import App
 
     class TestApp(App[None]):
         def on_mount(self) -> None:

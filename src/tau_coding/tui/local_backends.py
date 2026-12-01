@@ -11,17 +11,17 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from typing import ClassVar, Literal, cast
 
+from anytext.app import ComposeResult
+from anytext.binding import Binding
+from anytext.containers import Vertical
+from anytext.css.query import NoMatches
+from anytext.events import DescendantFocus, Key
+from anytext.renderables.bar import Bar as BarRenderable
+from anytext.screen import ModalScreen
+from anytext.widgets import Input, Label, ListItem, ListView, ProgressBar, Select, Static
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.style import StyleType
 from rich.text import Text
-from textual.app import ComposeResult
-from textual.binding import Binding
-from textual.containers import Vertical
-from textual.css.query import NoMatches
-from textual.events import DescendantFocus, Key
-from textual.renderables.bar import Bar as BarRenderable
-from textual.screen import ModalScreen
-from textual.widgets import Input, Label, ListItem, ListView, ProgressBar, Select, Static
 
 from tau_coding.local_backends import (
     LocalAction,

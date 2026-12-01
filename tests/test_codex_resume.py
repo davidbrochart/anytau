@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from textual.widgets import OptionList
+from anytext.widgets import OptionList
 
 from pi_event_helpers import assistant_done, assistant_start
 from tau_agent import AssistantMessage

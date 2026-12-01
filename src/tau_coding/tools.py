@@ -15,7 +15,7 @@ import json
 import os
 import signal
 import tempfile
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
@@ -83,6 +83,16 @@ class ReadOperations:
     read_bytes: Callable[[Path], bytes]
     size_bytes: Callable[[Path], int] | None = None
     read_prefix: Callable[[Path, int], bytes] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FileOperations:
+    """Host workspace access used by the built-in file tools."""
+
+    resolve_path: Callable[[str], Path]
+    read: ReadOperations
+    write_text: Callable[[Path, str], None]
+    replace_text: Callable[[Path, Sequence[tuple[str, str]]], tuple[str, str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,10 +200,12 @@ def create_coding_tools(
     cwd: str | Path | None = None,
     shell_command_prefix: str | None = None,
     image_support: ImageSupportState | None = None,
+    terminal_tool: AgentTool | None = None,
+    file_operations: FileOperations | None = None,
 ) -> list[AgentTool]:
     """Create the default coding-tool set for a local project.
 
-    The returned tools are ordered as `read`, `write`, `edit`, and `bash`.
+    The final tool is the host terminal tool, or the default Bash tool.
     Relative paths used with those tools are resolved against `cwd`; when `cwd`
     is omitted, the process current working directory at factory-call time is
     used. The tools share per-path write/edit locks within this process so
@@ -202,10 +214,15 @@ def create_coding_tools(
     """
     root = Path.cwd() if cwd is None else Path(cwd)
     return [
-        create_read_tool(cwd=root, image_support=image_support),
-        create_write_tool(cwd=root),
-        create_edit_tool(cwd=root),
-        create_bash_tool(cwd=root, shell_command_prefix=shell_command_prefix),
+        create_read_tool(
+            cwd=root,
+            image_support=image_support,
+            operations=file_operations.read if file_operations is not None else None,
+            resolve_path=file_operations.resolve_path if file_operations is not None else None,
+        ),
+        create_write_tool(cwd=root, operations=file_operations),
+        create_edit_tool(cwd=root, operations=file_operations),
+        terminal_tool or create_bash_tool(cwd=root, shell_command_prefix=shell_command_prefix),
     ]
 
 
@@ -214,6 +231,7 @@ def create_read_tool_definition(
     cwd: str | Path | None = None,
     operations: ReadOperations | None = None,
     image_support: ImageSupportState | None = None,
+    resolve_path: Callable[[str], Path] | None = None,
 ) -> ToolDefinition:
     """Create a definition for the `read` tool.
 
@@ -239,7 +257,11 @@ def create_read_tool_definition(
     ) -> AgentToolResult:
         del signal
         raw_path = _str_arg(arguments, "path")
-        path = _path_arg(arguments, "path", cwd=root)
+        path = (
+            resolve_path(raw_path)
+            if resolve_path is not None
+            else _path_arg(arguments, "path", cwd=root)
+        )
         offset = _optional_int_arg(arguments, "offset")
         limit = _optional_int_arg(arguments, "limit")
 
@@ -433,16 +455,20 @@ def create_read_tool(
     cwd: str | Path | None = None,
     operations: ReadOperations | None = None,
     image_support: ImageSupportState | None = None,
+    resolve_path: Callable[[str], Path] | None = None,
 ) -> AgentTool:
     """Create an `AgentTool` for reading UTF-8 text files and supported images."""
     return create_read_tool_definition(
         cwd=cwd,
         operations=operations,
         image_support=image_support,
+        resolve_path=resolve_path,
     ).to_agent_tool()
 
 
-def create_write_tool_definition(*, cwd: str | Path | None = None) -> ToolDefinition:
+def create_write_tool_definition(
+    *, cwd: str | Path | None = None, operations: FileOperations | None = None
+) -> ToolDefinition:
     """Create a definition for the `write` tool.
 
     The tool writes the supplied string `content` to `path`, resolving relative
@@ -462,12 +488,15 @@ def create_write_tool_definition(*, cwd: str | Path | None = None) -> ToolDefini
         signal: ToolCancellationToken | None = None,
     ) -> AgentToolResult:
         del signal
-        path = _path_arg(arguments, "path", cwd=root)
+        path = _file_tool_path(arguments, root, operations)
         content = _str_arg(arguments, "content")
 
         async with _file_lock(path):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            if operations is None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            else:
+                operations.write_text(path, content)
 
         return AgentToolResult(
             content=[TextContent(text=f"Successfully wrote to {path}.")],
@@ -494,12 +523,16 @@ def create_write_tool_definition(*, cwd: str | Path | None = None) -> ToolDefini
     )
 
 
-def create_write_tool(*, cwd: str | Path | None = None) -> AgentTool:
+def create_write_tool(
+    *, cwd: str | Path | None = None, operations: FileOperations | None = None
+) -> AgentTool:
     """Create an `AgentTool` for creating or overwriting UTF-8 text files."""
-    return create_write_tool_definition(cwd=cwd).to_agent_tool()
+    return create_write_tool_definition(cwd=cwd, operations=operations).to_agent_tool()
 
 
-def create_edit_tool_definition(*, cwd: str | Path | None = None) -> ToolDefinition:
+def create_edit_tool_definition(
+    *, cwd: str | Path | None = None, operations: FileOperations | None = None
+) -> ToolDefinition:
     """Create a definition for the `edit` tool.
 
     The tool applies one or more exact text replacements to a single UTF-8 file
@@ -525,24 +558,27 @@ def create_edit_tool_definition(*, cwd: str | Path | None = None) -> ToolDefinit
     ) -> AgentToolResult:
         del signal
         prepared = _prepare_edit_arguments(arguments)
-        path = _path_arg(prepared, "path", cwd=root)
+        path = _file_tool_path(prepared, root, operations)
         edits = _edits_arg(prepared)
 
-        if not path.exists():
-            raise ToolInputError(f"Could not edit file: {path}. File not found.")
-        if path.is_dir():
-            raise ToolInputError(f"Could not edit file: {path}. Path is a directory.")
-
         async with _file_lock(path):
-            raw_content = path.read_text(encoding="utf-8")
-            bom, content = _strip_bom(raw_content)
-            original_ending = detect_line_ending(content)
-            normalized = normalize_to_lf(content)
-            base_content, new_content = apply_edits_to_normalized_content(
-                normalized, edits, str(path)
-            )
-            final_content = bom + restore_line_endings(new_content, original_ending)
-            path.write_text(final_content, encoding="utf-8")
+            if operations is not None:
+                replacements = [(edit["oldText"], edit["newText"]) for edit in edits]
+                base_content, new_content = operations.replace_text(path, replacements)
+            else:
+                if not path.exists():
+                    raise ToolInputError(f"Could not edit file: {path}. File not found.")
+                if path.is_dir():
+                    raise ToolInputError(f"Could not edit file: {path}. Path is a directory.")
+                raw_content = path.read_text(encoding="utf-8")
+                bom, content = _strip_bom(raw_content)
+                original_ending = detect_line_ending(content)
+                normalized = normalize_to_lf(content)
+                base_content, new_content = apply_edits_to_normalized_content(
+                    normalized, edits, str(path)
+                )
+                final_content = bom + restore_line_endings(new_content, original_ending)
+                path.write_text(final_content, encoding="utf-8")
 
         diff_text, first_changed_line = generate_diff_string(base_content, new_content)
         patch = generate_unified_patch(str(path), base_content, new_content)
@@ -604,9 +640,11 @@ def create_edit_tool_definition(*, cwd: str | Path | None = None) -> ToolDefinit
     )
 
 
-def create_edit_tool(*, cwd: str | Path | None = None) -> AgentTool:
+def create_edit_tool(
+    *, cwd: str | Path | None = None, operations: FileOperations | None = None
+) -> AgentTool:
     """Create an `AgentTool` for exact, validated text replacement in one file."""
-    return create_edit_tool_definition(cwd=cwd).to_agent_tool()
+    return create_edit_tool_definition(cwd=cwd, operations=operations).to_agent_tool()
 
 
 def create_bash_tool_definition(
@@ -1061,6 +1099,14 @@ def _str_arg(arguments: Mapping[str, JSONValue], name: str) -> str:
     if not isinstance(value, str):
         raise ToolInputError(f"{name} must be a string")
     return value
+
+
+def _file_tool_path(
+    arguments: Mapping[str, JSONValue], cwd: Path, operations: FileOperations | None
+) -> Path:
+    if operations is not None:
+        return operations.resolve_path(_str_arg(arguments, "path"))
+    return _path_arg(arguments, "path", cwd=cwd)
 
 
 def _path_arg(arguments: Mapping[str, JSONValue], name: str, *, cwd: Path) -> Path:

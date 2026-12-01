@@ -14,8 +14,8 @@ from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
 
 if TYPE_CHECKING:
-    from textual import events
-    from textual.widget import Widget
+    from anytext import events
+    from anytext.widget import Widget
 
     from tau_coding.extensions.providers import DynamicProvider
     from tau_coding.extensions.runtime import ExtensionRuntime

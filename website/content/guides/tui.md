@@ -366,3 +366,9 @@ compatibility default.
 - [Sessions](/guides/sessions/) — resume, branch, rename, export.
 - [Providers & models](/guides/providers-and-models/) — switch and add models.
 - [Managing context](/guides/context/) — compaction and thinking modes.
+
+## Embedding in AnyShell
+
+AnyTau uses Anytext. AnyShell supplies the pane driver and terminal tool when
+starting the TUI. Commands entered with `!` or `!!` and agent calls through
+the `anyshell` tool use the same AnyShell session.

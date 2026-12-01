@@ -4,9 +4,9 @@ import asyncio
 from io import StringIO
 
 import pytest
+from anytext.app import App
+from anytext.widgets import Input, Label, ListView, ProgressBar, Select, Static
 from rich.console import Console
-from textual.app import App
-from textual.widgets import Input, Label, ListView, ProgressBar, Select, Static
 
 from tau_coding.extensions import (
     DynamicProvider,

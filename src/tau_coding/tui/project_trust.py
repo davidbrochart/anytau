@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import ClassVar
 
-from textual.app import App, ComposeResult
-from textual.binding import Binding, BindingType
-from textual.containers import Vertical
-from textual.events import Key
-from textual.screen import ModalScreen
-from textual.widgets import Label, ListItem, ListView, Static
+from anytext.app import App, ComposeResult
+from anytext.binding import Binding, BindingType
+from anytext.containers import Vertical
+from anytext.driver import Driver
+from anytext.events import Key
+from anytext.screen import ModalScreen
+from anytext.widgets import Label, ListItem, ListView, Static
 
 from tau_coding.project_trust import ProjectTrustRequest, TrustChoice
 from tau_coding.tui.themes import TAU_DARK_THEME, textual_theme_for_tui_theme
@@ -165,8 +167,14 @@ class ProjectTrustScreen(ModalScreen[TrustChoice | None]):
 
 
 class _ProjectTrustApp(App[TrustChoice | None]):
-    def __init__(self, request: ProjectTrustRequest) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        request: ProjectTrustRequest,
+        *,
+        driver_class: Callable[..., Driver] | None = None,
+        capture_output: bool = True,
+    ) -> None:
+        super().__init__(driver_class=driver_class, capture_output=capture_output)
         tau_dark = textual_theme_for_tui_theme(TAU_DARK_THEME.name)
         self.register_theme(tau_dark)
         self.theme = tau_dark.name
@@ -179,6 +187,13 @@ class _ProjectTrustApp(App[TrustChoice | None]):
         )
 
 
-async def prompt_project_trust(request: ProjectTrustRequest) -> TrustChoice | None:
+async def prompt_project_trust(
+    request: ProjectTrustRequest,
+    *,
+    driver_class: Callable[..., Driver] | None = None,
+    capture_output: bool = True,
+) -> TrustChoice | None:
     """Run the frontend adapter and return the Tau policy choice."""
-    return await _ProjectTrustApp(request).run_async()
+    return await _ProjectTrustApp(
+        request, driver_class=driver_class, capture_output=capture_output
+    ).run_async()

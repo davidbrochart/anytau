@@ -12,18 +12,15 @@ from types import SimpleNamespace
 from typing import BinaryIO
 
 import pytest
-from rich.console import Console
-from rich.panel import Panel
-from rich.text import Text
-from textual import events
-from textual.color import Color
-from textual.containers import Container, VerticalScroll
-from textual.content import Content
-from textual.content import Style as TextualStyle
-from textual.geometry import Offset
-from textual.screen import Screen
-from textual.selection import SELECT_ALL, Selection
-from textual.widgets import (
+from anytext import events
+from anytext.color import Color
+from anytext.containers import Container, VerticalScroll
+from anytext.content import Content
+from anytext.content import Style as TextualStyle
+from anytext.geometry import Offset
+from anytext.screen import Screen
+from anytext.selection import SELECT_ALL, Selection
+from anytext.widgets import (
     Collapsible,
     Input,
     Label,
@@ -33,7 +30,10 @@ from textual.widgets import (
     Static,
     TextArea,
 )
-from textual.widgets import Markdown as TextualMarkdown
+from anytext.widgets import Markdown as TextualMarkdown
+from rich.console import Console
+from rich.panel import Panel
+from rich.text import Text
 
 from conftest import isolate_home
 from tau_agent import (
@@ -4154,7 +4154,7 @@ async def test_detached_transcript_message_ignores_stale_selection_hit(
         assert widget.allow_select is False
 
         # Model a compositor hit left over from before the widget was removed.
-        from textual.geometry import Offset
+        from anytext.geometry import Offset
 
         monkeypatch.setattr(
             app.screen, "get_widget_and_offset_at", lambda x, y: (widget, Offset(0, 0))

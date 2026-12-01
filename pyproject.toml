@@ -3,7 +3,7 @@ requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"
 
 [project]
-name = "tau-ai"
+name = "anytau"
 version = "0.4.12"
 description = "A Python implementation of a minimalist Pi-style coding-agent harness."
 readme = "README.md"
@@ -18,7 +18,7 @@ dependencies = [
     "pydantic>=2.11",
     "pygments>=2.18",
     "rich>=13.0",
-    "textual>=8.2.8",
+    "anytext>=9.4.0,<10",
     "typer>=0.12",
 ]
 
@@ -29,7 +29,7 @@ Repository = "https://github.com/huggingface/tau"
 Issues = "https://github.com/huggingface/tau/issues"
 
 [project.scripts]
-tau = "tau_coding.cli:app"
+anytau = "tau_coding.cli:app"
 
 [dependency-groups]
 dev = [
@@ -39,7 +39,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/tau_ai", "src/tau_agent", "src/tau_coding"]
+packages = ["src/anytau", "src/tau_ai", "src/tau_agent", "src/tau_coding"]
 
 [tool.ruff]
 line-length = 100

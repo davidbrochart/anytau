@@ -15,26 +15,25 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, auto
+from functools import partial
 from inspect import isawaitable
 from io import StringIO
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Literal, Protocol, TypeVar, cast
 
-from rich.console import Console, Group
-from rich.style import Style
-from rich.text import Text
-from textual import constants as textual_constants
-from textual import events, on
-from textual.app import App, ComposeResult
-from textual.binding import Binding, BindingsMap
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
-from textual.css.query import NoMatches
-from textual.events import Key, Resize
-from textual.screen import ModalScreen
-from textual.strip import Strip
-from textual.timer import Timer
-from textual.widget import Widget
-from textual.widgets import (
+from anytext import constants as textual_constants
+from anytext import events, on
+from anytext.app import App, ComposeResult
+from anytext.binding import Binding, BindingsMap
+from anytext.containers import Container, Horizontal, Vertical, VerticalScroll
+from anytext.css.query import NoMatches
+from anytext.driver import Driver
+from anytext.events import Key, Resize
+from anytext.screen import ModalScreen
+from anytext.strip import Strip
+from anytext.timer import Timer
+from anytext.widget import Widget
+from anytext.widgets import (
     Button,
     Input,
     Label,
@@ -44,7 +43,10 @@ from textual.widgets import (
     Static,
     TextArea,
 )
-from textual.worker import Worker
+from anytext.worker import Worker
+from rich.console import Console, Group
+from rich.style import Style
+from rich.text import Text
 
 from tau_agent.events import (
     AgentEndEvent,
@@ -150,6 +152,7 @@ from tau_coding.shell_config import load_shell_settings
 from tau_coding.skills import Skill
 from tau_coding.system_prompt import SystemPromptInspection
 from tau_coding.thinking import ThinkingLevel
+from tau_coding.tools import FileOperations
 from tau_coding.tui.adapter import TuiEventAdapter
 from tau_coding.tui.autocomplete import (
     CompletionItem,
@@ -3922,7 +3925,11 @@ class TauTuiApp(App[None]):
         background: $tau-transcript-background;
         padding: 0 0 0 2;
         overflow-x: auto;
-        scrollbar-size-vertical: 0;
+        scrollbar-size-vertical: 1;
+        scrollbar-background: $tau-transcript-background;
+        scrollbar-color: $tau-border;
+        scrollbar-color-hover: $tau-highlight-background;
+        scrollbar-color-active: $tau-accent;
         scrollbar-size-horizontal: 1;
     }
 
@@ -4616,6 +4623,8 @@ class TauTuiApp(App[None]):
         startup_alerts: Sequence[str] = (),
         startup_notices: Sequence[str] = (),
         initial_prompt: str | None = None,
+        driver_class: Callable[..., Driver] | None = None,
+        capture_output: bool = True,
     ) -> None:
         self.tui_settings = tui_settings or TuiSettings()
         self.startup_message = startup_message
@@ -4626,7 +4635,7 @@ class TauTuiApp(App[None]):
         # This override is deliberately separate from durable settings. It is
         # reset with every app instance and never participates in tui.json.
         self._sidebar_visibility_override: bool | None = None
-        super().__init__()
+        super().__init__(driver_class=driver_class, capture_output=capture_output)
         self._register_tau_textual_themes()
         # Assign the resolved theme's name: it is always registered, while the
         # raw settings value may name a custom theme that failed to load. The
@@ -6197,6 +6206,7 @@ class TauTuiApp(App[None]):
             self._notify("Terminal commands are not available.", severity="error")
             return
 
+        tool_name = getattr(self.session, "terminal_tool_name", "bash")
         item_index = len(self.state.items)
         self.state.add_item(
             "tool",
@@ -6223,6 +6233,7 @@ class TauTuiApp(App[None]):
                     ok=False,
                     added_to_context=add_to_context,
                     output=str(exc),
+                    tool_name=tool_name,
                 )
             self._notify(f"Could not run command: {exc}", severity="error")
             await transcript.update_item(
@@ -6241,6 +6252,7 @@ class TauTuiApp(App[None]):
             ok=result.ok,
             added_to_context=result.added_to_context,
             output=result.output,
+            tool_name=tool_name,
         )
         self._follow_transcript_output()
         await transcript.update_item(
@@ -8942,9 +8954,16 @@ async def run_tui_app(
     append_system_prompt: str | None = None,
     trust_override: TrustOverride | None = None,
     thinking_level_override: ThinkingLevel | None = None,
+    driver_class: Callable[..., Driver] | None = None,
+    capture_output: bool = True,
+    terminal_tool: AgentTool | None = None,
+    file_operations: FileOperations | None = None,
 ) -> str | None:
-    """Run the Textual app and return the active id when its session is persisted."""
+    """Run the Anytext app and return the active id when its session is persisted."""
     _configure_herdr_textual_mouse()
+    app_options: dict[str, Any] = {}
+    if driver_class is not None or not capture_output:
+        app_options.update(driver_class=driver_class, capture_output=capture_output)
     if new_session and session_id is not None:
         raise RuntimeError("--session and --new-session cannot be used together")
 
@@ -9080,6 +9099,8 @@ async def run_tui_app(
                 auto_compact_token_threshold=auto_compact_token_threshold,
                 index_on_first_persist=index_on_first_persist,
                 shell_command_prefix=shell_settings.shell_command_prefix,
+                terminal_tool=terminal_tool,
+                file_operations=file_operations,
                 extension_paths=extension_paths,
                 extensions_enabled=extensions_enabled,
                 project_extensions_enabled=project_extensions_enabled,
@@ -9089,7 +9110,9 @@ async def run_tui_app(
                 trust_override=trust_override,
                 trust_default=shell_settings.default_project_trust,
                 trust_interactive=True,
-                trust_prompt=prompt_project_trust,
+                trust_prompt=partial(prompt_project_trust, **app_options)
+                if app_options
+                else prompt_project_trust,
                 defer_authoritative_writes=True,
                 owns_initial_provider=initial_provider is not None,
             ),
@@ -9138,6 +9161,7 @@ async def run_tui_app(
             startup_alerts=startup_alerts,
             startup_notices=all_startup_notices,
             initial_prompt=initial_prompt,
+            **app_options,
         )
         set_trust_prompt = getattr(session, "set_project_trust_prompt", None)
         if set_trust_prompt is not None:

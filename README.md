@@ -1,3 +1,11 @@
+# AnyTau
+
+AnyTau is a fork of Tau that runs its terminal UI on Anytext. Its `run_tui_app`
+accepts a host driver and terminal tool, which lets AnyShell embed the UI and
+run its shell commands through the active pane. Run the standalone fork from
+this checkout with `uv run anytau`. AnyTau retains Tau’s Python module names
+for extension compatibility, so install the two distributions separately.
+
 <p align="center">
   <img src="docs/assets/tau-header.svg" alt="Tau — a Python coding-agent harness inspired by Pi" width="100%" />
 </p>

@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from textual.app import App
-from textual.color import Color
-from textual.containers import Vertical
-from textual.widgets import Label, ListItem, ListView, Static
+from anytext.app import App
+from anytext.color import Color
+from anytext.containers import Vertical
+from anytext.widgets import Label, ListItem, ListView, Static
 from typer.testing import CliRunner
 
 from tau_agent.provider import ModelProvider

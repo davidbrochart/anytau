@@ -12,6 +12,19 @@ from pathlib import Path
 from subprocess import TimeoutExpired, run
 from typing import Any, ClassVar, Literal, Protocol
 
+from anytext.color import Color as TextualColor
+from anytext.containers import Container, Horizontal, Vertical, VerticalScroll
+from anytext.content import Content, Span
+from anytext.content import Style as TextualStyle  # type: ignore[attr-defined]
+from anytext.css.query import NoMatches
+from anytext.geometry import Offset
+from anytext.message import Message
+from anytext.selection import Selection
+from anytext.widget import Widget
+from anytext.widgets import Collapsible, Static
+from anytext.widgets import Markdown as TextualMarkdown
+from anytext.widgets._markdown import MarkdownParagraph  # not publicly re-exported
+from anytext.widgets.markdown import MarkdownFence
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 from rich.align import Align
@@ -24,19 +37,6 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
-from textual.color import Color as TextualColor
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
-from textual.content import Content, Span
-from textual.content import Style as TextualStyle  # type: ignore[attr-defined]
-from textual.css.query import NoMatches
-from textual.geometry import Offset
-from textual.message import Message
-from textual.selection import Selection
-from textual.widget import Widget
-from textual.widgets import Collapsible, Static
-from textual.widgets import Markdown as TextualMarkdown
-from textual.widgets._markdown import MarkdownParagraph  # not publicly re-exported
-from textual.widgets.markdown import MarkdownFence
 
 from tau_agent.tools import AgentTool, ToolCall
 from tau_coding.context_window import estimate_text_tokens

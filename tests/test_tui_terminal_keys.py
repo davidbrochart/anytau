@@ -3,9 +3,9 @@
 import asyncio
 
 import pytest
-from textual import events
-from textual._xterm_parser import XTermParser
-from textual.app import App, ComposeResult
+from anytext import events
+from anytext._xterm_parser import XTermParser
+from anytext.app import App, ComposeResult
 
 from tau_coding.tui.app import PromptInput
 

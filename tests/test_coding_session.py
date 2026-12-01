@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -1310,6 +1311,40 @@ async def test_terminal_command_can_run_without_context(tmp_path: Path) -> None:
     assert result.added_to_context is False
     entries = await storage.read_all()
     assert not any(isinstance(entry, MessageEntry) for entry in entries)
+
+
+@pytest.mark.anyio
+async def test_host_terminal_tool_is_shared_with_agent_and_context(tmp_path: Path) -> None:
+    commands = []
+
+    async def execute(tool_call_id, arguments, signal=None, on_update=None):
+        commands.append(arguments["command"])
+        return AgentToolResult(content=[TextContent(text="workspace")], details={"exit_code": 0})
+
+    tool = AgentTool(
+        name="anyshell",
+        label="AnyShell",
+        description="Run workspace commands",
+        parameters={"type": "object"},
+        execute_fn=execute,
+    )
+    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
+    config = replace(_config(tmp_path, FakeProvider([]), storage), terminal_tool=tool)
+    session = await CodingSession.load(config)
+    try:
+        assert session.terminal_tool_name == "anyshell"
+        assert {entry.name for entry in session.tools} == {"read", "write", "edit", "anyshell"}
+        visible = await session.run_terminal_command("pwd", add_to_context=True)
+        hidden = await session.run_terminal_command("ls", add_to_context=False)
+        assert commands == ["pwd", "ls"]
+        assert visible.ok and visible.output == hidden.output == "workspace"
+        messages = [
+            entry.message for entry in await storage.read_all() if isinstance(entry, MessageEntry)
+        ]
+        assert len(messages) == 1 and isinstance(messages[0], UserMessage)
+        assert "```anyshell\npwd" in messages[0].content
+    finally:
+        await session.aclose()
 
 
 # The shell_command_prefix feature routes commands through bash only on POSIX

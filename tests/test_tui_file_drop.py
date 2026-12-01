@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from textual import events
+from anytext import events
 
 from tau_coding.tui.app import PromptInput, TauTuiApp
 from tau_coding.tui.file_drop import normalize_dropped_paths

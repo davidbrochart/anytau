@@ -167,7 +167,12 @@ from tau_coding.thinking import (
     next_thinking_level,
     normalize_thinking_level,
 )
-from tau_coding.tools import ImageSupportState, create_bash_tool, create_coding_tools
+from tau_coding.tools import (
+    FileOperations,
+    ImageSupportState,
+    create_bash_tool,
+    create_coding_tools,
+)
 
 StreamingBehavior = Literal["steer", "follow_up"]
 SESSION_NAME_SYSTEM_PROMPT = (
@@ -412,6 +417,9 @@ class CodingSessionConfig:
     # Shared preparation keeps transcript/trust/index writes staged until
     # PreparedCodingSession.adopt() reaches its durable commit point.
     defer_authoritative_writes: bool = False
+    terminal_tool: AgentTool | None = None
+    """Host tool for input-bar commands and the default agent shell tool."""
+    file_operations: FileOperations | None = None
 
 
 class CodingSession:
@@ -714,6 +722,8 @@ class CodingSession:
                 cwd=config.cwd,
                 shell_command_prefix=config.shell_command_prefix,
                 image_support=image_support,
+                terminal_tool=config.terminal_tool,
+                file_operations=config.file_operations,
             )
         )
         tools = _filter_tools(
@@ -2526,6 +2536,8 @@ class CodingSession:
                 cwd=self._config.cwd,
                 shell_command_prefix=self._config.shell_command_prefix,
                 image_support=self._image_support,
+                terminal_tool=self._config.terminal_tool,
+                file_operations=self._config.file_operations,
             )
         )
         staged_tools = _filter_tools(
@@ -2852,6 +2864,8 @@ class CodingSession:
                 auto_compact_enabled=self._auto_compact_enabled,
                 thinking_level=self._thinking_level,
                 shell_command_prefix=self._config.shell_command_prefix,
+                terminal_tool=self._config.terminal_tool,
+                file_operations=self._config.file_operations,
                 skills_enabled=self._config.skills_enabled,
                 allowed_tool_names=self._config.allowed_tool_names,
                 extension_paths=self._config.extension_paths,
@@ -3253,6 +3267,11 @@ class CodingSession:
         expanded_skill = expand_skill_command(text, self._skills)
         return expanded_skill if expanded_skill is not None else text
 
+    @property
+    def terminal_tool_name(self) -> str:
+        tool = self._config.terminal_tool
+        return tool.name if tool is not None else "bash"
+
     async def run_terminal_command(
         self,
         command: str,
@@ -3264,11 +3283,11 @@ class CodingSession:
         if not normalized_command:
             raise ValueError("Terminal command cannot be empty")
 
-        bash_tool = create_bash_tool(
+        terminal_tool = self._config.terminal_tool or create_bash_tool(
             cwd=self.cwd,
             shell_command_prefix=self._config.shell_command_prefix,
         )
-        result = await bash_tool.execute("terminal-command", {"command": normalized_command})
+        result = await terminal_tool.execute("terminal-command", {"command": normalized_command})
         exit_code = None
         if isinstance(result.details, dict):
             raw_exit_code = result.details.get("exit_code")
@@ -3280,6 +3299,7 @@ class CodingSession:
                 content=_terminal_command_context_message(
                     normalized_command,
                     result.text,
+                    self.terminal_tool_name,
                 )
             )
             self._harness.append_message(context_message)
@@ -4963,10 +4983,10 @@ def _fallback_session_name(first_message: str) -> str | None:
     return _sanitize_session_name(first_message)
 
 
-def _terminal_command_context_message(command: str, output: str) -> str:
+def _terminal_command_context_message(command: str, output: str, tool_name: str = "bash") -> str:
     return (
         "Terminal command executed by the user.\n\n"
-        f"Command:\n```bash\n{command}\n```\n\n"
+        f"Command:\n```{tool_name}\n{command}\n```\n\n"
         f"Output:\n```text\n{output}\n```"
     )
 

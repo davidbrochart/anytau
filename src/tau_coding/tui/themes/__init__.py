@@ -15,12 +15,12 @@ from json import JSONDecodeError, loads
 from pathlib import Path
 from typing import Literal, get_args
 
+from anytext.color import Color as TextualColor
+from anytext.color import ColorParseError as TextualColorParseError
+from anytext.theme import Theme
 from rich.color import Color, ColorParseError
 from rich.errors import StyleSyntaxError
 from rich.style import Style
-from textual.color import Color as TextualColor
-from textual.color import ColorParseError as TextualColorParseError
-from textual.theme import Theme
 
 from tau_coding.resources import ResourceDiagnostic
 

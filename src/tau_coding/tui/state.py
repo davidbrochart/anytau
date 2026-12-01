@@ -984,11 +984,12 @@ def format_terminal_command_result_block(
     ok: bool,
     added_to_context: bool,
     output: str,
+    tool_name: str = "bash",
 ) -> str:
     """Format an input-bar terminal command result for visible TUI display."""
     status = "✓" if ok else "✗"
     suffix = " · added to context" if added_to_context else " · not added to context"
-    lines = [f"{status} bash{suffix}"]
+    lines = [f"{status} {tool_name}{suffix}"]
     if output:
         lines.append(_preview_text(output, max_lines=TERMINAL_COMMAND_OUTPUT_PREVIEW_LINES))
     return "\n".join(lines)

@@ -12,8 +12,8 @@ transcript.
 from pathlib import Path
 
 import pytest
-from textual.containers import Container
-from textual.widgets import Static
+from anytext.containers import Container
+from anytext.widgets import Static
 
 from conftest import isolate_home
 from tau_coding.extensions import ExtensionRuntime
