@@ -38,7 +38,7 @@ jobs:
         run: uv sync --dev --locked
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run pytest -v --color=yes
 
       - name: Run Ruff lint
         run: uv run ruff check .

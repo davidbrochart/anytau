@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.1.0",
+    "date": "2026-12-01",
+    "sections": {
+      "New": [
+        "Run the AnyTau terminal UI on Anytext.",
+        "Embed the TUI in an AnyShell pane with shared terminal commands and workspace file tools.",
+        "Scroll the transcript with a draggable scrollbar."
+      ]
+    }
+  },
+  {
     "version": "0.4.12",
     "date": "2026-11-21",
     "sections": {
