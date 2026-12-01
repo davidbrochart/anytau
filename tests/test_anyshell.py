@@ -1,0 +1,254 @@
+import anyio
+import pytest
+
+anyshell = pytest.importorskip("anyshell")
+
+pytestmark = pytest.mark.anyio
+
+
+async def test_tau_reads_the_current_workspace_and_streams_output(monkeypatch):
+    from tau_agent.messages import AssistantMessage, ToolCall
+    from tau_agent.provider_events import AssistantDoneEvent, TextDeltaEvent
+    from tau_ai import openai_compatible
+
+    class Provider:
+        closed = False
+
+        def __init__(self, config):
+            assert config.api_key == "test-key"
+
+        async def aclose(self):
+            self.closed = True
+
+        async def stream_response(self, *, model, system, messages, tools, **kwargs):
+            assert model == "test-model"
+            assert "'/docs'" in system
+            assert {tool.name for tool in tools} == {"list_directory", "read_file"}
+            if messages[-1].role == "user":
+                assert messages[-1].content == "Summarize the notes"
+                call = ToolCall(id="read", name="read_file", arguments={"path": "notes.txt"})
+                yield AssistantDoneEvent(
+                    reason="toolUse",
+                    message=AssistantMessage(content=[call], stop_reason="toolUse"),
+                )
+            else:
+                assert messages[-1].role == "toolResult"
+                assert messages[-1].content[0].text == "workspace notes"
+                message = AssistantMessage(content="First line\nSecond line")
+                for delta in ("First ", "line\nSecond ", "line"):
+                    yield TextDeltaEvent(content_index=0, delta=delta, partial=message)
+                yield AssistantDoneEvent(reason="stop", message=message)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    provider = Provider(openai_compatible.OpenAICompatibleConfig(api_key="test-key"))
+    monkeypatch.setattr(openai_compatible, "OpenAICompatibleProvider", lambda _: provider)
+    session = anyshell.Session(anyshell.MemoryFileSystem({"/docs/notes.txt": "workspace notes"}))
+    from anyshell.plugins import load_plugins
+
+    load_plugins(session, ["tau"])
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    result = await session.execute(
+        'cd docs; tau --model test-model "Summarize the notes" | cat', emit
+    )
+    assert result.status == 0, events
+    assert [event.value for event in events if event.kind == "output"] == [
+        "First line",
+        "Second line",
+    ]
+    assert provider.closed
+
+
+async def test_tau_ui_stays_in_its_pane(tmp_path, monkeypatch):
+    from anyshell.frontend import CommandInput, Shell, ShellApp
+    from anyshell.panes import ShellWorkspace
+    from anytext.app import App
+    from anytext.events import MouseMove
+
+    from anytau.anyshell_pane import TauPane
+    from tau_coding import session as tau_session
+    from tau_coding.provider_config import (
+        OpenAICompatibleProviderConfig,
+        ProviderSettings,
+        save_provider_settings,
+    )
+
+    workspace = tmp_path / "workspace"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "LICENSE").write_text("Example license", encoding="utf-8")
+    monkeypatch.setenv("TAU_HOME", str(tmp_path / "tau-home"))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    ovh = OpenAICompatibleProviderConfig(
+        name="ovh", models=("test-model",), default_model="test-model"
+    )
+    save_provider_settings(ProviderSettings(providers=(*ProviderSettings().providers, ovh)))
+    session = anyshell.Session(anyshell.LocalFileSystem(workspace))
+    from anyshell.plugins import load_plugins
+
+    load_plugins(session, ["tau"])
+    app = ShellApp(session)
+    original_driver = App.get_driver_class
+    original_tools = tau_session.create_coding_tools
+
+    async def wait_for(check):
+        with anyio.fail_after(8):
+            while not check():
+                await anyio.sleep(0.01)
+
+    async with app.run_test(size=(130, 36)) as pilot:
+        original = app.query_one(Shell)
+        await pilot.press("alt+v")
+        await wait_for(lambda: len(app.query(Shell)) == 2)
+        active = app.query_one(ShellWorkspace).active
+        assert active is not original
+        editor = active.query_one(CommandInput)
+        editor.value = "tau --provider ovh"
+        await pilot.press("enter")
+        await wait_for(lambda: bool(active.query(TauPane)))
+        pane = active.query_one(TauPane)
+        await wait_for(
+            lambda: (
+                pane.driver is not None
+                and pane.has_focus
+                and any("Ask Tau" in line.text for line in pane.frame)
+            )
+        )
+        assert pane.size.width < app.size.width
+        assert original.query_one("#shell-terminal").display
+        assert pane.session is active.session and not active.session.running
+        assert App.get_driver_class is original_driver
+        assert tau_session.create_coding_tools is original_tools
+        assert pane.driver._app.session.provider_name == "ovh"
+        assert pane.driver._app.session.model == "test-model"
+
+        await pilot.press("!", "l")
+        await wait_for(lambda: any("LICENSE" in line.text for line in pane.frame))
+        assert all(list(pane.render_line(y)) == list(line) for y, line in enumerate(pane.frame))
+        await pilot.press("escape")
+        pane.driver._app.query_one("#prompt").load_text("")
+
+        await pilot.press("alt+left")
+        original_editor = original.query_one(CommandInput)
+        await wait_for(lambda: original_editor.has_focus)
+        original_editor.value = "echo sibling"
+        await pilot.press("enter")
+        await wait_for(
+            lambda: any(
+                event.kind == "output" and event.value == "sibling" for event in original.output
+            )
+        )
+        await pilot.press("alt+right")
+        await wait_for(lambda: pane.has_focus)
+        prompt = pane.driver._app.query_one("#prompt")
+        prompt.load_text("!cd src")
+        await pilot.press("enter")
+        await wait_for(
+            lambda: (
+                active.session.cwd == "/src"
+                and any("✓ anyshell · added to context" in line.text for line in pane.frame)
+            )
+        )
+        prompt.load_text("!!pwd")
+        await pilot.press("enter")
+        await wait_for(
+            lambda: (
+                active.session.history[-1] == "pwd"
+                and any("/src" in line.text for line in pane.frame)
+                and any("✓ anyshell · not added to context" in line.text for line in pane.frame)
+            )
+        )
+        prompt.load_text("!answer = 42")
+        await pilot.press("enter")
+        await wait_for(lambda: active.session.variables.get("answer") == 42)
+        tools = {tool.name: tool for tool in pane.driver._app.session.tools}
+        assert set(tools) == {"read", "write", "edit", "anyshell"}
+        fs = active.session.filesystem
+        path = "/src/docs/notes.txt"
+        await tools["write"].execute(
+            "write", {"path": "docs/notes.txt", "content": "first\nsecond\n"}
+        )
+        assert fs.read_text(path) == "first\nsecond\n"
+        read = await tools["read"].execute(
+            "read", {"path": "docs/notes.txt", "offset": 2, "limit": 1}
+        )
+        assert read.text.splitlines()[0] == "second"
+        async with fs.open(path) as handle:
+            edit = await tools["edit"].execute(
+                "edit",
+                {
+                    "path": "docs/notes.txt",
+                    "edits": [{"oldText": "second", "newText": "updated"}],
+                },
+            )
+            with anyio.fail_after(2):
+                await handle.wait_changed()
+        assert "-second\n+updated" in edit.details["patch"]
+        result = await tools["anyshell"].execute(
+            "replace", {"command": "edit docs/notes.txt --replace first ready"}
+        )
+        assert result.details["exit_code"] == 0
+        assert fs.read_text(path) == "ready\nupdated\n"
+        result = await tools["anyshell"].execute("model-command", {"command": "echo {answer}; pwd"})
+        assert result.text == "42\n/src"
+        assert result.details["exit_code"] == 0
+        assert active.session.history[-1] == "echo {answer}; pwd"
+        result = await tools["anyshell"].execute(
+            "model-timeout", {"command": "sleep 30", "timeout": 0.1}
+        )
+        assert result.details["exit_code"] == 124
+        assert result.text.endswith("Command timed out")
+        for _ in range(2):
+            prompt.load_text("!!for number in range(30): echo {number}")
+            await pilot.press("enter")
+            await pilot.pause()
+        transcript = pane.driver._app.query_one("#transcript")
+        await wait_for(lambda: transcript.show_vertical_scrollbar and transcript.scroll_y > 0)
+        scrollbar = transcript.vertical_scrollbar
+        assert scrollbar.region.width == 1
+        initial_scroll = transcript.scroll_y
+        screen = pane.driver._app.screen
+        with pane.driver._app._context():
+            thumb_y = next(
+                y
+                for y in range(scrollbar.region.y, scrollbar.region.bottom)
+                if screen.get_style_at(scrollbar.region.x, y).meta.get("@mouse.down") == "grab"
+            )
+        await pilot.mouse_down(pane, offset=(scrollbar.region.x, thumb_y))
+        await wait_for(lambda: scrollbar.grabbed is not None)
+        await pilot._post_mouse_events(
+            [MouseMove], pane, offset=(scrollbar.region.x, thumb_y - 3), button=1
+        )
+        await wait_for(lambda: transcript.scroll_y < initial_scroll)
+        await pilot.mouse_up(pane, offset=(scrollbar.region.x, thumb_y - 3))
+        await wait_for(lambda: scrollbar.grabbed is None)
+        await pilot.press("slash", "l", "o", "g", "i", "n", "enter")
+        await wait_for(lambda: type(pane.driver._app.screen).__name__ == "LoginMethodPickerScreen")
+        await pilot.press("escape", "ctrl+d")
+        await wait_for(lambda: not active.query(TauPane) and editor.has_focus)
+        assert app.is_running
+        assert active.session.last_status == 0
+        assert active.session.cwd == "/src"
+        assert active.session.variables["answer"] == 42
+        assert original.session.cwd == "/"
+
+        editor.value = "tau"
+        await pilot.press("enter")
+        await wait_for(lambda: bool(active.query(TauPane)))
+        pane = active.query_one(TauPane)
+        await wait_for(
+            lambda: pane.driver is not None and any("Ask Tau" in line.text for line in pane.frame)
+        )
+        pane.driver._app.query_one("#prompt").load_text("!sleep 30")
+        await pilot.press("enter")
+        await wait_for(lambda: active.session.running)
+        await pilot.press("alt+w")
+        await wait_for(
+            lambda: (
+                len(app.query(Shell)) == 1
+                and not active.session.running
+                and original_editor.has_focus
+            )
+        )

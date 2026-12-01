@@ -154,6 +154,30 @@ Tau follows a few rules:
 - **Documentation follows implementation.** The public docs explain the result;
   `dev-notes/` preserves the phase-by-phase build journal.
 
+## Use AnyTau inside AnyShell
+
+Install AnyTau and AnyShell in the same desktop Python environment. AnyShell
+discovers the `tau` command from AnyTau’s plugin entry point. For the current
+development versions, run this from the AnyTau checkout with AnyShell next to it:
+
+```sh
+uv run --with-editable ../anyshell anyshell
+```
+
+Enter `tau` to open the full TUI in the active pane. `!command`, `!!command`,
+and the model’s `anyshell` tool run in that pane’s shell session. Tau’s file
+tools use the same filesystem and working directory. Ctrl+D returns to the
+shell and preserves its variables and directory. Use `/login` to configure a
+provider, or `/login openai-codex` to sign in with Codex.
+
+For a one-shot question, set `OPENAI_API_KEY` and pass a prompt and a model:
+
+```sh
+uv run --with-editable ../anyshell anyshell -c 'tau --model YOUR_MODEL "Explain this repository"'
+```
+
+The one-shot command provides read-only workspace tools.
+
 ## Use Tau as a library
 
 ```python
