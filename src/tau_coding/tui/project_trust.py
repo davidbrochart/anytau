@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import ClassVar
+from typing import ClassVar, cast
 
 from anytext.app import App, ComposeResult
 from anytext.binding import Binding, BindingType
@@ -194,6 +194,7 @@ async def prompt_project_trust(
     capture_output: bool = True,
 ) -> TrustChoice | None:
     """Run the frontend adapter and return the Tau policy choice."""
-    return await _ProjectTrustApp(
+    choice = await _ProjectTrustApp(
         request, driver_class=driver_class, capture_output=capture_output
     ).run_async()
+    return cast(TrustChoice | None, choice)

@@ -21,7 +21,7 @@ for extension compatibility, so install the two distributions separately.
   ·
   <a href="https://twotimespi.dev/internals/architecture/">Architecture</a>
   ·
-  <a href="https://pypi.org/project/tau-ai/">PyPI</a>
+  <a href="https://pypi.org/project/anytau/">PyPI</a>
   ·
   <a href="https://github.com/huggingface/tau/issues/1">Roadmap</a>
 </p>
@@ -66,75 +66,21 @@ or rendering. Frontends consume events.
 
 ## Install
 
-Tau is published on PyPI as `tau-ai` and installs a `tau` command.
-It requires Python 3.12 or newer. The recommended installers use
-[`uv`](https://docs.astral.sh/uv/) and install it first when necessary.
+AnyTau requires Python 3.12 or newer and installs the `anytau` command.
 
-macOS and Linux:
-
-```bash
-curl -LsSf https://twotimespi.dev/install.sh | sh
-```
-
-Windows PowerShell:
-
-```powershell
-irm https://twotimespi.dev/install.ps1 | iex
-```
-
-The installers do not use `sudo`. They announce before installing `uv`, install
-Tau in an isolated tool environment, verify `tau --version`, and report if a
-shell restart is needed. You can [inspect the shell installer](https://twotimespi.dev/install.sh)
-or [PowerShell installer](https://twotimespi.dev/install.ps1) before running it.
-
-Already have a package manager? Install Tau directly:
-
-```bash
-uv tool install tau-ai
-# or
-pipx install tau-ai
-# or
-python -m pip install tau-ai
-```
-
-Then check it worked:
-
-```bash
-tau --version
-```
-
-Tau is also available on [conda-forge](https://conda-forge.org), and can be installed using [pixi](https://pixi.prefix.dev/latest/#installation):
-
-```bash
-pixi global install tau-ai
-```
-
-Upgrade a normal installation with:
-
-```bash
-tau update
+```sh
+uv tool install anytau
+anytau --version
 ```
 
 For local development:
 
-```bash
-git clone https://github.com/huggingface/tau.git
-cd tau
-uv sync --dev
-uv run tau --version
+```sh
+git clone https://github.com/davidbrochart/anytau.git
+cd anytau
+uv sync --dev --locked
+uv run anytau --version
 ```
-
-To make the checkout-backed command available globally, install it as an
-editable tool:
-
-```bash
-uv tool install --editable --force .
-```
-
-Run that command again after `git pull`. Editable installs expose source-code
-changes immediately, but the tool environment's package metadata, dependencies,
-and entry points are only refreshed when uv reinstalls the tool. Without the
-refresh, `tau --version` can still show the version from the previous install.
 
 ## Quickstart
 
@@ -142,7 +88,7 @@ Run Tau from the project you want it to work on:
 
 ```bash
 cd my-project
-tau
+anytau
 ```
 
 Then type a request and press **Enter**:
@@ -154,14 +100,14 @@ explain what this project does
 One-shot print mode is useful for scripts and quick prompts:
 
 ```bash
-tau -p "summarize the architecture"
-tau --cwd /path/to/project -p "find the CLI entry point"
+anytau -p "summarize the architecture"
+anytau --cwd /path/to/project -p "find the CLI entry point"
 ```
 
 Tau needs a model provider. Start Tau and connect one with `/login`:
 
 ```bash
-tau
+anytau
 ```
 
 ```text
