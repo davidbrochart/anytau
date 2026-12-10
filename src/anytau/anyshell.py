@@ -1,4 +1,4 @@
-"""Optional in-process Tau command with read-only workspace tools."""
+"""Register Tau's chat integration and commands in AnyShell."""
 
 from __future__ import annotations
 
@@ -7,10 +7,9 @@ import json
 import os
 import sys
 from contextlib import aclosing
-from importlib.util import find_spec
 
 import anyio
-from anyshell import Command, Context, LocalFileSystem, Session, ShellError
+from anyshell import Command, Context, Session, ShellError
 from anyshell.filesystem import format_filesystem_error
 
 _FILE_LIMIT = 64 * 1024
@@ -21,7 +20,10 @@ def register(session: Session) -> None:
     """Register AnyTau’s command on native Python."""
     if sys.platform == "emscripten":
         return
+    from .anyshell_chat import InlineTau
+
     session.register(Command("tau", "Ask Tau about the current workspace.", tau))
+    session.chat_factory = InlineTau
 
 
 def _workspace_tools(ctx: Context):
@@ -93,23 +95,26 @@ async def tau(
     ctx: Context,
     stdout,
 ) -> None:
-    """Open Tau in this pane or ask a one-shot question with read-only tools."""
+    """Show or configure inline Tau chat, or ask a one-shot question."""
     if prompt is None:
-        if not isinstance(ctx.fs, LocalFileSystem):
-            raise ShellError("the Tau pane requires a local filesystem")
-        if find_spec("anytext") is None:
-            raise ShellError("the Tau pane requires the Anytext frontend")
-        from .anyshell_pane import open_tau
+        from tau_coding.provider_config import ProviderConfigError
 
-        if not stdout.is_terminal:
-            raise ShellError("the Tau pane requires an interactive terminal")
-        await ctx.open_view(
-            open_tau(ctx.shell_session, model=model, provider_name=provider),
-            after_command=True,
-        )
+        from .anyshell_chat import InlineTau
+
+        chat = ctx.shell_session.get_chat()
+        if not isinstance(chat, InlineTau):
+            raise ShellError("Tau is not the active inline chat provider")
+        try:
+            if provider is None and model is None:
+                message = chat.status()
+            else:
+                message = await chat.select(provider, model)
+        except ProviderConfigError as error:
+            raise ShellError(str(error)) from error
+        await stdout.send(message)
         return
     if provider is not None:
-        raise ShellError("--provider requires the interactive Tau pane")
+        raise ShellError("use tau --provider without a prompt to select the inline chat provider")
 
     from tau_agent.harness import AgentHarness, AgentHarnessConfig
     from tau_ai.env import openai_compatible_config_from_env

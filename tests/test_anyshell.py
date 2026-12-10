@@ -68,7 +68,7 @@ async def test_tau_ui_stays_in_its_pane(tmp_path, monkeypatch):
     from anytext.app import App
     from anytext.events import MouseMove
 
-    from anytau.anyshell_pane import TauPane
+    from anytau.anyshell_pane import TauPane, open_tau
     from tau_coding import session as tau_session
     from tau_coding.provider_config import (
         OpenAICompatibleProviderConfig,
@@ -84,11 +84,20 @@ async def test_tau_ui_stays_in_its_pane(tmp_path, monkeypatch):
     ovh = OpenAICompatibleProviderConfig(
         name="ovh", models=("test-model",), default_model="test-model"
     )
-    save_provider_settings(ProviderSettings(providers=(*ProviderSettings().providers, ovh)))
+    save_provider_settings(
+        ProviderSettings(default_provider="ovh", providers=(*ProviderSettings().providers, ovh))
+    )
     session = anyshell.Session(anyshell.LocalFileSystem(workspace))
     from anyshell.plugins import load_plugins
 
     load_plugins(session, ["tau"])
+
+    async def open_embedded_view(*, ctx: anyshell.Context):
+        await ctx.open_view(
+            open_tau(ctx.shell_session, model=None, provider_name="ovh"), after_command=True
+        )
+
+    session.register(anyshell.Command("tau-view", "Open the embedded view", open_embedded_view))
     app = ShellApp(session)
     original_driver = App.get_driver_class
     original_tools = tau_session.create_coding_tools
@@ -105,7 +114,7 @@ async def test_tau_ui_stays_in_its_pane(tmp_path, monkeypatch):
         active = app.query_one(ShellWorkspace).active
         assert active is not original
         editor = active.query_one(CommandInput)
-        editor.value = "tau --provider ovh"
+        editor.value = "tau-view"
         await pilot.press("enter")
         await wait_for(lambda: bool(active.query(TauPane)))
         pane = active.query_one(TauPane)
@@ -234,7 +243,7 @@ async def test_tau_ui_stays_in_its_pane(tmp_path, monkeypatch):
         assert active.session.variables["answer"] == 42
         assert original.session.cwd == "/"
 
-        editor.value = "tau"
+        editor.value = "tau-view"
         await pilot.press("enter")
         await wait_for(lambda: bool(active.query(TauPane)))
         pane = active.query_one(TauPane)
@@ -252,3 +261,128 @@ async def test_tau_ui_stays_in_its_pane(tmp_path, monkeypatch):
                 and original_editor.has_focus
             )
         )
+
+
+async def test_inline_chat(tmp_path, monkeypatch):
+    import sys
+    from shlex import quote
+
+    from rich.console import Console
+    from rich.markdown import Markdown
+
+    from anytau.anyshell import register
+    from tau_agent import AssistantMessage, ToolCall
+    from tau_agent.provider_events import AssistantDoneEvent, TextDeltaEvent
+    from tau_coding import session as tau_session
+    from tau_coding.provider_config import (
+        OpenAICompatibleProviderConfig,
+        ProviderSettings,
+        save_provider_settings,
+    )
+
+    monkeypatch.setenv("TAU_HOME", str(tmp_path / "tau"))
+    ovh = OpenAICompatibleProviderConfig(
+        name="ovh", models=("test-model",), default_model="test-model"
+    )
+    save_provider_settings(
+        ProviderSettings(default_provider="ovh", providers=(*ProviderSettings().providers, ovh))
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "sub").mkdir()
+    notes = workspace / "sub" / "notes.txt"
+    notes.write_text("before\n")
+    shell = anyshell.Session(anyshell.LocalFileSystem(workspace), allow_external=True)
+    register(shell)
+    output = []
+    calls = []
+    providers = []
+    native = f"{quote(sys.executable)} -c {quote('print(123)')}"
+
+    class Provider:
+        closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+        async def stream_response(self, *, model, system, messages, tools, **kwargs):
+            calls.append([message.role for message in messages])
+            assert model == "test-model"
+            assert {tool.name for tool in tools} == {"read", "write", "edit", "anyshell"}
+            if len(calls) == 1:
+                commands = ["git init; git status", native, f"!{native}"]
+                content = [
+                    ToolCall(id=f"tool-{i}", name="anyshell", arguments={"command": command})
+                    for i, command in enumerate(commands)
+                ]
+                content.append(
+                    ToolCall(
+                        id="edit-notes",
+                        name="edit",
+                        arguments={
+                            "path": "sub/notes.txt",
+                            "edits": [{"oldText": "before", "newText": "after"}],
+                        },
+                    )
+                )
+                yield AssistantDoneEvent(
+                    reason="toolUse",
+                    message=AssistantMessage(content=content, stop_reason="toolUse"),
+                )
+                return
+            if len(calls) == 2:
+                results = [message for message in messages if message.role == "toolResult"]
+                assert "On branch" in results[0].content[0].text
+                assert all(
+                    "Command exited with code" in result.content[0].text for result in results[1:3]
+                )
+            if len(calls) == 3:
+                assert [message.content for message in messages if message.role == "user"] == [
+                    "first? '",
+                    "second? (",
+                ]
+                assert shell.cwd == "/sub"
+            message = AssistantMessage(content="**A reply**\n\n- item")
+            yield TextDeltaEvent(content_index=0, delta="**A reply**", partial=message)
+            yield AssistantDoneEvent(reason="stop", message=message)
+
+    def build(config, **kwargs):
+        assert config.name == "ovh"
+        provider = Provider()
+        providers.append(provider)
+        return provider
+
+    monkeypatch.setattr(tau_session, "_create_runtime_provider", build)
+
+    async def emit(event):
+        assert event.kind != "view"
+        if event.kind in {"output", "error"}:
+            output.append(event.value)
+
+    commands = (
+        "tau",
+        "tau --provider ovh",
+        "?first? '",
+        "cd sub",
+        "tau",
+        "? second? (",
+        native,
+    )
+    async with shell.background():
+        for command in commands:
+            result = await shell.execute(command, emit)
+            assert result.status == 0, (command, output)
+        assert output.count("Tau chat uses ovh (test-model). Enter ? followed by a message.") == 2
+        replies = [item for item in output if isinstance(item, Markdown)]
+        assert len(replies) == 2
+        console = Console(color_system=None)
+        with console.capture() as capture:
+            console.print(replies[0])
+        assert "A reply" in capture.get() and "**" not in capture.get()
+        assert output[-1] == "123"
+        assert output.count("$ git init; git status") == 1
+        (diff,) = [item for item in output if isinstance(item, anyshell.DiffOutput)]
+        assert diff.path == "/sub/notes.txt"
+        assert "-before\n+after" in diff.patch
+        assert notes.read_text() == "after\n"
+    assert len(providers) == 1 and providers[0].closed

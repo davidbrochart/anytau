@@ -369,6 +369,12 @@ compatibility default.
 
 ## Embedding in AnyShell
 
-AnyTau uses Anytext. AnyShell supplies the pane driver and terminal tool when
-starting the TUI. Commands entered with `!` or `!!` and agent calls through
-the `anyshell` tool use the same AnyShell session.
+Start a line with `?` to chat directly in the AnyShell pane. Both `?what changed?`
+and `? what changed?` send a message. The conversation stays in that pane as you
+run shell commands and ask follow-up questions. Tau uses its default provider.
+To select another provider, run `tau --provider ovh` and continue with `?`.
+Switching providers starts a fresh conversation. The `anyshell` tool can run
+registered commands such as `git` and `rg`.
+
+Run `tau` in AnyShell to see the current inline chat provider. Use the
+standalone `anytau` command to open the full TUI.

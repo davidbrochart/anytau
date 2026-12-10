@@ -164,11 +164,15 @@ development versions, run this from the AnyTau checkout with AnyShell next to it
 uv run --with-editable ../anyshell anyshell
 ```
 
-Enter `tau` to open the full TUI in the active pane. `!command`, `!!command`,
-and the model’s `anyshell` tool run in that pane’s shell session. Tau’s file
-tools use the same filesystem and working directory. Ctrl+D returns to the
-shell and preserves its variables and directory. Use `/login` to configure a
-provider, or `/login openai-codex` to sign in with Codex.
+Start a line with `?` to chat directly in the AnyShell pane. Both `?what changed?`
+and `? what changed?` send a message. The conversation stays in that pane as you
+run shell commands and ask follow-up questions. Tau uses its default provider.
+To select another provider, run `tau --provider ovh` and continue with `?`.
+Switching providers starts a fresh conversation. The `anyshell` tool can run
+registered commands such as `git` and `rg`.
+
+Run `tau` with no arguments to see the current inline chat provider. Use the
+standalone `anytau` command for the full TUI and its `/login` provider setup.
 
 For a one-shot question, set `OPENAI_API_KEY` and pass a prompt and a model:
 

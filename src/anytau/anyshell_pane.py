@@ -64,7 +64,7 @@ def _file_operations(session):
     )
 
 
-def _terminal_tool(pane):
+def _terminal_tool(execute):
     from tau_agent.tools import AgentTool
 
     return AgentTool(
@@ -89,8 +89,71 @@ def _terminal_tool(pane):
             "required": ["command"],
             "additionalProperties": False,
         },
-        execute_fn=pane.execute_command,
+        execute_fn=execute,
         execution_mode="sequential",
+    )
+
+
+async def _execute_shell_command(session, width, lock, arguments, signal):
+    from tau_agent.messages import TextContent
+    from tau_agent.tools import AgentToolResult
+    from tau_coding.tools import truncate_tail
+
+    command = arguments.get("command")
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command must be a nonempty AnyShell command")
+    timeout = arguments.get("timeout")
+    if timeout is not None and (
+        type(timeout) not in {int, float} or not math.isfinite(timeout) or timeout <= 0
+    ):
+        raise ValueError("timeout must be a positive number of seconds")
+    output = []
+
+    async def emit(event):
+        if event.kind in {"output", "error"}:
+            output.append(format_value(event.value))
+
+    async def watch_cancel(scope):
+        while not signal.is_cancelled():
+            await anyio.sleep(0.05)
+        scope.cancel()
+
+    status = 130
+    cancelled = True
+    with anyio.move_on_after(timeout) as deadline:
+        async with anyio.create_task_group() as group:
+            if signal is not None:
+                group.start_soon(watch_cancel, group.cancel_scope)
+            try:
+                async with lock:
+                    if signal is None or not signal.is_cancelled():
+                        result = await session.execute(
+                            command,
+                            emit,
+                            output_width=width,
+                            allow_external=False,
+                        )
+                        status = result.status
+                        cancelled = result.cancelled
+            finally:
+                group.cancel_scope.cancel()
+    if deadline.cancel_called:
+        status = 124
+    captured = truncate_tail("\n".join(output))
+    text = captured.content or "(no output)"
+    if captured.truncated:
+        text += "\n[Output truncated]"
+    if status:
+        if deadline.cancel_called:
+            outcome = "Command timed out"
+        elif cancelled:
+            outcome = "Command cancelled"
+        else:
+            outcome = f"Command exited with code {status}"
+        text += f"\n\n{outcome}"
+    return AgentToolResult(
+        content=[TextContent(text=text)],
+        details={"exit_code": status},
     )
 
 
@@ -162,65 +225,12 @@ class TauPane(Widget, can_focus=True):
         self.error = None
 
     async def execute_command(self, tool_call_id, arguments, signal=None, on_update=None):
-        from tau_agent.messages import TextContent
-        from tau_agent.tools import AgentToolResult
-        from tau_coding.tools import truncate_tail
-
-        command = arguments.get("command")
-        if not isinstance(command, str) or not command.strip():
-            raise ValueError("command must be a nonempty AnyShell command")
-        timeout = arguments.get("timeout")
-        if timeout is not None and (
-            type(timeout) not in {int, float} or not math.isfinite(timeout) or timeout <= 0
-        ):
-            raise ValueError("timeout must be a positive number of seconds")
-        output = []
-
-        async def emit(event):
-            if event.kind in {"output", "error"}:
-                output.append(format_value(event.value))
-
-        async def watch_cancel(scope):
-            while not signal.is_cancelled():
-                await anyio.sleep(0.05)
-            scope.cancel()
-
-        status = 130
-        cancelled = True
-        with anyio.move_on_after(timeout) as deadline:
-            async with anyio.create_task_group() as group:
-                if signal is not None:
-                    group.start_soon(watch_cancel, group.cancel_scope)
-                try:
-                    async with self._command_lock:
-                        if signal is None or not signal.is_cancelled():
-                            result = await self.session.execute(
-                                command, emit, output_width=max(1, self.size.width)
-                            )
-                            status = result.status
-                            cancelled = result.cancelled
-                finally:
-                    group.cancel_scope.cancel()
-        if deadline.cancel_called:
-            status = 124
-        captured = truncate_tail("\n".join(output))
-        text = captured.content or "(no output)"
-        if captured.truncated:
-            text += "\n[Output truncated]"
-        if status:
-            if deadline.cancel_called:
-                outcome = "Command timed out"
-            elif cancelled:
-                outcome = "Command cancelled"
-            else:
-                outcome = f"Command exited with code {status}"
-            text += f"\n\n{outcome}"
+        result = await _execute_shell_command(
+            self.session, max(1, self.size.width), self._command_lock, arguments, signal
+        )
         if self.session.exit_status is not None and self.driver is not None:
             self.driver.exit()
-        return AgentToolResult(
-            content=[TextContent(text=text)],
-            details={"exit_code": status},
-        )
+        return result
 
     def on_mount(self):
         self.focus(scroll_visible=False)
@@ -290,7 +300,7 @@ def open_tau(session, *, model, provider_name):
                     provider_name=provider_name,
                     driver_class=partial(_PaneDriver, pane=pane),
                     capture_output=False,
-                    terminal_tool=_terminal_tool(pane),
+                    terminal_tool=_terminal_tool(pane.execute_command),
                     file_operations=_file_operations(session),
                 )
             except Exception as error:
