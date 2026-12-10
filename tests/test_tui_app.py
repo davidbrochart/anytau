@@ -23,6 +23,7 @@ from anytext.screen import Screen
 from anytext.selection import SELECT_ALL, Selection
 from anytext.widgets import (
     Collapsible,
+    DiffView,
     Input,
     Label,
     ListItem,
@@ -109,7 +110,7 @@ from tau_coding.system_prompt import (
     SystemPromptSource,
     format_system_prompt_inspection,
 )
-from tau_coding.tools import create_coding_tools
+from tau_coding.tools import create_coding_tools, generate_unified_patch
 from tau_coding.tui import app as tui_app
 from tau_coding.tui.adapter import TuiEventAdapter
 from tau_coding.tui.app import (
@@ -2026,7 +2027,12 @@ async def test_sequential_edits_share_one_file_row() -> None:
                         ),
                     ]
                 ),
-                ToolResultMessage(tool_call_id="w1", tool_name="edit", content="patched a"),
+                ToolResultMessage(
+                    tool_call_id="w1",
+                    tool_name="edit",
+                    content="patched a",
+                    details={"path": "a.py", "patch": generate_unified_patch("a.py", "x", "y")},
+                ),
                 AssistantMessage(
                     content=[
                         TextContent(text="\n\n"),
@@ -2037,7 +2043,15 @@ async def test_sequential_edits_share_one_file_row() -> None:
                         ),
                     ]
                 ),
-                ToolResultMessage(tool_call_id="w2", tool_name="edit", content="patched b"),
+                ToolResultMessage(
+                    tool_call_id="w2",
+                    tool_name="edit",
+                    content="patched b",
+                    details={
+                        "path": "b.py",
+                        "patch": generate_unified_patch("b.py", "p\n", "q\n"),
+                    },
+                ),
             )
         )
     )
@@ -2048,10 +2062,46 @@ async def test_sequential_edits_share_one_file_row() -> None:
         rows = [
             widget for widget in app.query(TranscriptMessageWidget) if widget.item.role == "tool"
         ]
+        assert len(app.query(DiffView)) == 2
+        assert all(diff.size.height > 0 for diff in app.query(DiffView))
+        await pilot.press("ctrl+o")
+        assert not app.query(DiffView)
+        await pilot.press("ctrl+o")
+        assert len(app.query(DiffView)) == 2
 
     assert len(rows) == 1
     assert rows[0].item.grouped_tool_calls is not None
     assert rows[0].selection_text == "→ Edited 2 files\n  - a.py\n  - b.py"
+
+
+@pytest.mark.anyio
+async def test_live_edit_mounts_diff_when_result_arrives() -> None:
+    app = TauTuiApp(FakeSession())
+    started = ToolExecutionStartEvent(
+        tool_call_id="edit-1", tool_name="edit", args={"path": "a.py"}
+    )
+    finished = ToolExecutionEndEvent(
+        tool_call_id=started.tool_call_id,
+        tool_name="edit",
+        result=AgentToolResult(
+            content="patched",
+            details={"path": "a.py", "patch": generate_unified_patch("a.py", "old\n", "new\n")},
+        ),
+        is_error=False,
+    )
+
+    async with app.run_test() as pilot:
+        app.adapter.apply(started)
+        await app._apply_streaming_transcript_event(started)
+        assert not app.query(DiffView)
+        app.adapter.apply(finished)
+        await app._apply_streaming_transcript_event(finished)
+        await pilot.pause()
+        diff = app.query_one(DiffView)
+        assert diff.size.height >= 2
+        assert diff.split
+        assert not diff.wrap
+        assert not diff.annotations
 
 
 @pytest.mark.anyio

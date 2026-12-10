@@ -1033,7 +1033,8 @@ def generate_diff_string(old: str, new: str) -> tuple[str, int | None]:
 
 def generate_unified_patch(path: str, old: str, new: str) -> str:
     return "".join(
-        difflib.unified_diff(
+        line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+        for line in difflib.unified_diff(
             old.splitlines(keepends=True),
             new.splitlines(keepends=True),
             fromfile=path,

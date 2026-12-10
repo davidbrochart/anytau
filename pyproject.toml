@@ -18,7 +18,7 @@ dependencies = [
     "pydantic>=2.11",
     "pygments>=2.18",
     "rich>=13.0",
-    "anytext>=9.4.0,<10",
+    "anytext>=9.5.0,<10",
     "cyclopts>=5.5.3",
 ]
 

@@ -630,6 +630,7 @@ class TuiState:
             role="tool",
             text=format_tool_result_summary(name=tool_name, ok=not is_error),
             tool_call_id=tool_call_id,
+            tool_name=tool_name,
             tool_result_text=result_text,
             tool_result=result,
         )

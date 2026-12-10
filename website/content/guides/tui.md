@@ -205,6 +205,12 @@ for other tools. Compaction and grouping affect only the TUI display; execution,
 session history, and print-mode transcripts retain every complete call and
 result.
 
+Successful `edit` calls show a scrollable side-by-side diff in the compact
+transcript, including edits grouped across files. The diff uses color and line
+numbers to show additions and removals. Long lines scroll horizontally. In
+narrow panes the diff switches to a unified layout. Press **Ctrl+O** to see the
+text patch in the expanded tool output.
+
 Markdown link hover styling underlines only the linked text, never the rest of its
 row. User message blocks use the same theme background as the prompt field and sidebar,
 with light vertical padding so they read as blocks rather than highlighted lines.
