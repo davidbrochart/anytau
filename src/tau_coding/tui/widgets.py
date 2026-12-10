@@ -56,6 +56,7 @@ from tau_coding.tui.state import (
     RESULTFUL_FILE_GROUP_NAMES,
     TOOL_TIMER_MIN_SECONDS,
     ChatItem,
+    GroupedToolCall,
     TuiState,
     format_elapsed,
     format_tool_call_invocation,
@@ -630,7 +631,8 @@ def _edit_patches(
         return ()
     patches = []
     for row in item.tool_batch_items or [item]:
-        for call in row.grouped_tool_calls or [row]:
+        calls: Sequence[ChatItem | GroupedToolCall] = row.grouped_tool_calls or (row,)
+        for call in calls:
             if call.tool_name != "edit" or not (call.tool_result_text or "").startswith("✓"):
                 continue
             details = call.tool_result.details if call.tool_result is not None else None
