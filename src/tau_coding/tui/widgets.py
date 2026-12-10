@@ -14,7 +14,7 @@ from typing import Any, ClassVar, Literal, Protocol
 import anyio
 from anyio.abc import TaskGroup
 from anytext.color import Color as TextualColor
-from anytext.containers import Container, Horizontal, Vertical, VerticalScroll
+from anytext.containers import Container, Vertical, VerticalScroll
 from anytext.content import Content, Span
 from anytext.content import Style as TextualStyle  # type: ignore[attr-defined]
 from anytext.css.query import NoMatches
@@ -22,7 +22,7 @@ from anytext.geometry import Offset
 from anytext.message import Message
 from anytext.selection import Selection
 from anytext.widget import Widget
-from anytext.widgets import Collapsible, Static
+from anytext.widgets import Collapsible, DiffView, Static
 from anytext.widgets import Markdown as TextualMarkdown
 from anytext.widgets._markdown import MarkdownParagraph  # not publicly re-exported
 from anytext.widgets.markdown import MarkdownFence
@@ -623,7 +623,26 @@ def _system_prompt_source_color(source: SystemPromptSource, *, theme: TuiTheme) 
     }[source.kind]
 
 
-class TranscriptMessageWidget(Horizontal):
+def _edit_patches(
+    item: ChatItem, *, expanded: bool, result_markup: str | None
+) -> tuple[tuple[str, str], ...]:
+    if item.role != "tool" or expanded or result_markup is not None:
+        return ()
+    patches = []
+    for row in item.tool_batch_items or [item]:
+        for call in row.grouped_tool_calls or [row]:
+            if call.tool_name != "edit" or not (call.tool_result_text or "").startswith("✓"):
+                continue
+            details = call.tool_result.details if call.tool_result is not None else None
+            if isinstance(details, dict):
+                patch = details.get("patch")
+                path = details.get("path")
+                if isinstance(patch, str) and patch.strip():
+                    patches.append((path if isinstance(path, str) else "", patch))
+    return tuple(patches)
+
+
+class TranscriptMessageWidget(Vertical):
     """One selectable transcript message rendered as a full-height role block."""
 
     DEFAULT_CSS = """
@@ -637,6 +656,11 @@ class TranscriptMessageWidget(Horizontal):
         width: 1fr;
         height: auto;
         padding: 0 1 0 1;
+    }
+
+    TranscriptMessageWidget > DiffView {
+        width: 1fr;
+        margin: 0 1;
     }
 
     TranscriptMessageWidget > .transcript-markdown-body > MarkdownParagraph {
@@ -666,6 +690,7 @@ class TranscriptMessageWidget(Horizontal):
         self._show_tool_results = show_tool_results
         self._invocation = invocation if item.role == "tool" else None
         self._result_markup = result_markup if item.role == "tool" else None
+        self._patches = _edit_patches(item, expanded=show_tool_results, result_markup=result_markup)
         self.selection_text = transcript_item_selection_text(
             item,
             show_tool_results=show_tool_results,
@@ -701,6 +726,17 @@ class TranscriptMessageWidget(Horizontal):
 
     def compose(self) -> Any:
         yield self._body_widget()
+        for path, patch in self._patches:
+            if len(self._patches) > 1 and path:
+                yield Static(path, markup=False, classes="transcript-message-body")
+            try:
+                diff = DiffView.from_unified_diff(patch, split=True, wrap=False, annotations=False)
+            except ValueError:
+                # Older results may contain patches without newline markers.
+                yield Static(patch, markup=False, classes="transcript-message-body")
+                continue
+            diff.styles.height = min(12, max(1, patch.count("\n") - 3))
+            yield diff
 
     def _body_widget(self) -> Widget:
         body: Static | ThemedMarkdownWidget
@@ -766,6 +802,9 @@ class TranscriptMessageWidget(Horizontal):
         where remounting the widget causes visible layout flicker.
         """
         if self.item.role == "custom" or not _use_plain_transcript_body(self.item):
+            return False
+        patches = _edit_patches(self.item, expanded=show_tool_results, result_markup=result_markup)
+        if patches != self._patches:
             return False
         self._show_tool_results = show_tool_results
         self._invocation = invocation if self.item.role == "tool" else None

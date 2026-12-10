@@ -216,7 +216,7 @@ async def test_tau_ui_stays_in_its_pane(tmp_path, monkeypatch):
         transcript = pane.driver._app.query_one("#transcript")
         await wait_for(lambda: transcript.show_vertical_scrollbar and transcript.scroll_y > 0)
         scrollbar = transcript.vertical_scrollbar
-        assert scrollbar.region.width == 1
+        assert scrollbar.region.width == 2
         initial_scroll = transcript.scroll_y
         screen = pane.driver._app.screen
         with pane.driver._app._context():

@@ -3923,7 +3923,7 @@ class TauTuiApp(App[None]):
         background: $tau-transcript-background;
         padding: 0 0 0 2;
         overflow-x: auto;
-        scrollbar-size-vertical: 1;
+        scrollbar-size-vertical: 2;
         scrollbar-background: $tau-transcript-background;
         scrollbar-color: $tau-border;
         scrollbar-color-hover: $tau-highlight-background;

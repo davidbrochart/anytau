@@ -55,7 +55,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.15,<5" },
-    { name = "anytext", specifier = ">=9.4.0,<10" },
+    { name = "anytext", specifier = ">=9.5.0,<10" },
     { name = "cyclopts", specifier = ">=5.5.3" },
     { name = "httpx2", extras = ["socks"], specifier = ">=2.17,<3" },
     { name = "packaging", specifier = ">=24.0" },
@@ -75,7 +75,7 @@ dev = [
 
 [[package]]
 name = "anytext"
-version = "9.4.0"
+version = "9.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -88,9 +88,9 @@ dependencies = [
     { name = "typing-extensions", version = "4.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
     { name = "typing-extensions", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7f/31/376d7773a82748aa683ffea82cea9f9bc1e7ce612af1f71495e84a05f51a/anytext-9.4.0.tar.gz", hash = "sha256:2c0744ce0d11a87e8d586446609cd20e9ec7c37bcfa965d3d390add946dbdd93", size = 1046088, upload-time = "2026-11-22T10:57:01.024Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/65/49/c57cd0c4a8653731de7591a4cf1d632a795fca7fb9eb51d358e6643bb95b/anytext-9.5.0.tar.gz", hash = "sha256:3e2cbaf700f0bca62155cff2e917339a05c265d95a2b72220b3d6c46398a2e8d", size = 1064566, upload-time = "2026-12-02T13:57:18.324Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/11/8b/e61e945964bf6c153e548e7d7cbca94e22af3635982e793409a962c4429a/anytext-9.4.0-py3-none-any.whl", hash = "sha256:279172e22f94f658262e32fd1cd6ee85324b4ea9a517896956465f03039286c2", size = 754680, upload-time = "2026-11-22T10:56:59.147Z" },
+    { url = "https://files.pythonhosted.org/packages/77/93/2ea4dbff13dff3cf06480c442cdc74dcf6933050902204c0dd9aa7081588/anytext-9.5.0-py3-none-any.whl", hash = "sha256:91a68a61e1871d67410ea6b27d0391dd264a3b3c29aa3c64958e63f53d1037c8", size = 767431, upload-time = "2026-12-02T13:57:16.781Z" },
 ]
 
 [[package]]
