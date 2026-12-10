@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.5.0",
+    "date": "2026-12-10",
+    "sections": {
+      "New": [
+        "Chat with Tau directly in an AnyShell pane using `?`. Replies stream as Markdown and the conversation stays with the pane.",
+        "Show side-by-side file diffs after successful edit calls in the compact Tau transcript."
+      ],
+      "Changed": [
+        "Use `tau --provider NAME` in AnyShell to choose the inline chat provider.",
+        "Limit Tau's AnyShell command tool to registered shell commands."
+      ]
+    }
+  },
+  {
     "version": "0.3.0",
     "date": "2026-12-01",
     "sections": {
