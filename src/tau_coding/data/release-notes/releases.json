@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.6.0",
+    "date": "2026-12-11",
+    "sections": {
+      "New": [
+        "Let Tau list, split, and focus AnyShell panes and target commands to a specific pane when the host exposes pane controls.",
+        "Show pane tool arguments, results, and errors in inline chat."
+      ],
+      "Changed": [
+        "Show file paths for write and edit calls. Embedded prompts, file-tool results, and edit diffs use AnyShell workspace paths."
+      ]
+    }
+  },
+  {
     "version": "0.5.0",
     "date": "2026-12-10",
     "sections": {
