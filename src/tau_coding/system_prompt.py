@@ -10,6 +10,7 @@ from typing import Literal
 from xml.sax.saxutils import escape
 
 from tau_agent.tools import AgentTool
+from tau_coding.paths import workspace_path
 from tau_coding.self_docs import tau_docs_path, tau_examples_path, tau_readme_path
 from tau_coding.skills import Skill
 
@@ -68,6 +69,7 @@ class BuildSystemPromptOptions:
     append_sections: Sequence[PromptSection] = field(default_factory=tuple)
     extra_sections: Sequence[PromptSection] = field(default_factory=tuple)
     custom_prompt_source: str | None = None
+    workspace_root: Path | None = None
 
 
 def build_system_prompt(options: BuildSystemPromptOptions) -> str:
@@ -78,7 +80,8 @@ def build_system_prompt(options: BuildSystemPromptOptions) -> str:
 def build_system_prompt_inspection(options: BuildSystemPromptOptions) -> SystemPromptInspection:
     """Build Tau's system prompt and attribute every contiguous section."""
     current_date = options.current_date or date.today()
-    cwd = _format_path(options.cwd)
+    root = options.workspace_root
+    cwd = workspace_path(options.cwd, root) if root is not None else _format_path(options.cwd)
     sources: list[SystemPromptSource] = []
 
     if options.custom_prompt is not None:
@@ -104,7 +107,7 @@ def build_system_prompt_inspection(options: BuildSystemPromptOptions) -> SystemP
                     "\n\nIn addition to the tools above, you may have access to other custom tools "
                     "depending on the project."
                     f"\n\nGuidelines:\n{format_guidelines(options.tools, options.extra_guidelines)}"
-                    f"\n\n{format_tau_documentation()}"
+                    + (f"\n\n{format_tau_documentation()}" if root is None else "")
                 ),
             )
         )
@@ -134,9 +137,9 @@ def build_system_prompt_inspection(options: BuildSystemPromptOptions) -> SystemP
     add_sections(append_sections, "append")
     add_sections(options.extra_sections, "extension")
 
-    sources.extend(_project_context_sources(options.context_files))
+    sources.extend(_project_context_sources(options.context_files, root))
     if _has_tool(options.tools, "read"):
-        sources.extend(_skill_sources(options.skills))
+        sources.extend(_skill_sources(options.skills, root))
     sources.extend(
         (
             SystemPromptSource(
@@ -287,11 +290,16 @@ def format_project_context(context_files: Sequence[ProjectContextFile]) -> str:
 
 def _project_context_sources(
     context_files: Sequence[ProjectContextFile],
+    root: Path | None = None,
 ) -> tuple[SystemPromptSource, ...]:
     if not context_files:
         return ()
     sources: list[SystemPromptSource] = []
     for index, context_file in enumerate(context_files):
+        path = context_file.path
+        if root is not None:
+            native = Path(path)
+            path = workspace_path(native, root) if native.is_relative_to(root) else native.name
         prefix = (
             "\n\n<project_context>\n\nProject-specific instructions and guidelines:\n\n"
             if index == 0
@@ -302,9 +310,9 @@ def _project_context_sources(
             SystemPromptSource(
                 kind="context",
                 label="Project instructions",
-                source=context_file.path,
+                source=path,
                 content=(
-                    f'{prefix}<project_instructions path="{escape(context_file.path)}">\n'
+                    f'{prefix}<project_instructions path="{escape(path)}">\n'
                     f"{context_file.content}\n</project_instructions>{suffix}"
                 ),
             )
@@ -312,9 +320,16 @@ def _project_context_sources(
     return tuple(sources)
 
 
-def _skill_sources(skills: Sequence[Skill]) -> tuple[SystemPromptSource, ...]:
+def _skill_sources(
+    skills: Sequence[Skill], root: Path | None = None
+) -> tuple[SystemPromptSource, ...]:
     visible_skills = sorted(
-        (skill for skill in skills if not skill.disable_model_invocation),
+        (
+            skill
+            for skill in skills
+            if not skill.disable_model_invocation
+            and (root is None or skill.path.is_relative_to(root))
+        ),
         key=lambda item: item.name,
     )
     if not visible_skills:
@@ -330,12 +345,13 @@ def _skill_sources(skills: Sequence[Skill]) -> tuple[SystemPromptSource, ...]:
     sources: list[SystemPromptSource] = []
     for index, skill in enumerate(visible_skills):
         description = skill.description or "No description"
+        path = workspace_path(skill.path, root) if root is not None else str(skill.path)
         entry = "\n".join(
             (
                 "  <skill>",
                 f"    <name>{escape(skill.name)}</name>",
                 f"    <description>{escape(description)}</description>",
-                f"    <location>{escape(str(skill.path))}</location>",
+                f"    <location>{escape(path)}</location>",
                 "  </skill>",
             )
         )
@@ -343,7 +359,7 @@ def _skill_sources(skills: Sequence[Skill]) -> tuple[SystemPromptSource, ...]:
             SystemPromptSource(
                 kind="skill",
                 label=f"Skill: {skill.name}",
-                source=str(skill.path),
+                source=path,
                 content=(prefix if index == 0 else "\n")
                 + entry
                 + ("\n</available_skills>" if index == len(visible_skills) - 1 else ""),

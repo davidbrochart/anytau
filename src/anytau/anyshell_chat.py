@@ -3,21 +3,79 @@
 from __future__ import annotations
 
 from contextlib import aclosing
-from pathlib import Path
+from json import dumps
 from typing import TYPE_CHECKING
 
 import anyio
 from anyshell import DiffOutput, Event, LocalFileSystem, ShellError
 from rich.markdown import Markdown
 
+from tau_agent.messages import TextContent, ToolCall
+from tau_coding.tui.state import format_tool_call_invocation
+
 from .anyshell_pane import _execute_shell_command, _file_operations, _terminal_tool
 
 if TYPE_CHECKING:
     from anyio.abc import TaskGroup
     from anyshell import Session
-    from anyshell.engine import Emitter
+    from anyshell.engine import Emitter, PaneHost
 
     from tau_coding.session import CodingSession
+
+
+def _pane_tool(host: PaneHost, source: Session):
+    from tau_agent.tools import AgentTool, AgentToolResult
+
+    async def execute(tool_call_id, arguments, signal=None, on_update=None):
+        action = arguments.get("action")
+        pane_id = arguments.get("pane_id")
+        if pane_id is not None and type(pane_id) is not int:
+            raise ShellError("pane_id must be an integer")
+        if action == "list":
+            result = {"panes": host.list_panes()}
+        elif action == "split":
+            direction = arguments.get("direction")
+            if direction not in ("left", "right", "up", "down"):
+                raise ShellError("split requires direction left, right, up, or down")
+            target = source if pane_id is None else host.pane_session(pane_id)
+            orientation = "horizontal" if direction in ("left", "right") else "vertical"
+            result = {
+                "pane_id": await host.split_session(
+                    target, orientation, before=direction in ("left", "up")
+                )
+            }
+        elif action == "focus":
+            if pane_id is None:
+                raise ShellError("focus requires a pane_id")
+            host.focus_pane_id(pane_id)
+            result = {"pane_id": pane_id}
+        else:
+            raise ShellError("action must be list, split, or focus")
+        return AgentToolResult(content=[TextContent(text=dumps(result))], details=result)
+
+    return AgentTool(
+        name="pane",
+        label="Pane",
+        description=(
+            "List, split, or focus shell panes. Split opens and focuses a new pane "
+            "to the left, right, above, or below and returns its ID. By default, split the pane "
+            "that started the chat. Pass the ID as pane_id to the shell tool to "
+            "run a command in that pane."
+        ),
+        prompt_snippet="List, split, or focus workspace panes.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "split", "focus"]},
+                "direction": {"type": "string", "enum": ["left", "right", "up", "down"]},
+                "pane_id": {"type": "integer"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        execute_fn=execute,
+        execution_mode="sequential",
+    )
 
 
 class InlineTau:
@@ -78,9 +136,16 @@ class InlineTau:
             settings, provider_name=self.provider_name, model=self.model
         )
 
+        host = getattr(shell, "pane_host", None)
+
         async def execute(tool_call_id, arguments, signal=None, on_update=None):
+            target = shell
+            if (pane_id := arguments.get("pane_id")) is not None:
+                if host is None or type(pane_id) is not int:
+                    raise ShellError("pane_id must identify a workspace pane")
+                target = host.pane_session(pane_id)
             return await _execute_shell_command(
-                shell, self._output_width, self._command_lock, arguments, signal
+                target, self._output_width, self._command_lock, arguments, signal
             )
 
         prepared = await prepare_coding_session(
@@ -95,7 +160,8 @@ class InlineTau:
                 requested_model=self.model,
                 provider_settings=settings,
                 runtime_provider_config=selection.provider,
-                terminal_tool=_terminal_tool(execute),
+                terminal_tool=_terminal_tool(execute, pane_targeting=host is not None),
+                additional_tools=(_pane_tool(host, shell),) if host is not None else (),
                 file_operations=_file_operations(shell),
                 extensions_enabled=False,
             )
@@ -133,7 +199,22 @@ class InlineTau:
                             event.args.get("command") if event.tool_name == "anyshell" else None
                         )
                         label = f"$ {command}" if command else f"Tau · {event.tool_name}"
+                        if event.tool_name in {"read", "write", "edit"}:
+                            call = ToolCall(
+                                id=event.tool_call_id, name=event.tool_name, arguments=event.args
+                            )
+                            label = f"Tau · {format_tool_call_invocation(call)}"
+                        elif event.tool_name == "pane":
+                            label += f" {dumps(event.args, ensure_ascii=False)}"
                         await emit(Event("output", label))
+                    elif event.type == "tool_execution_end" and event.tool_name == "pane":
+                        result = "\n".join(
+                            item.text
+                            for item in event.result.content
+                            if isinstance(item, TextContent)
+                        )
+                        status = "error" if event.is_error else "result"
+                        await emit(Event("output", f"Tau · pane {status} · {result}"))
                     elif (
                         event.type == "tool_execution_end"
                         and event.tool_name == "edit"
@@ -143,12 +224,7 @@ class InlineTau:
                         patch = event.result.details.get("patch")
                         if isinstance(patch, str) and patch.strip():
                             path = event.result.details.get("path")
-                            fs = shell.filesystem
-                            title = ""
-                            if isinstance(path, str) and isinstance(fs, LocalFileSystem):
-                                native = Path(path)
-                                if native.is_relative_to(fs.root):
-                                    title = "/" + native.relative_to(fs.root).as_posix()
+                            title = path if isinstance(path, str) else ""
                             await emit(Event("output", DiffOutput(patch, title)))
                     elif event.type == "message_end" and event.message.role == "assistant":
                         if event.message.text.strip():

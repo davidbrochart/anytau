@@ -9,6 +9,12 @@ from os import environ
 from pathlib import Path
 
 
+def workspace_path(path: Path, root: Path) -> str:
+    """Format a native path under an embedded shell's root."""
+    relative = path.relative_to(root)
+    return "/" if relative == Path(".") else "/" + relative.as_posix()
+
+
 def _default_tau_home() -> Path:
     """Return the configured Tau home, falling back to ``~/.tau``."""
     value = environ.get("TAU_HOME")
