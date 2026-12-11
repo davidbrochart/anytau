@@ -429,6 +429,7 @@ class CodingSessionConfig:
     terminal_tool: AgentTool | None = None
     """Host tool for input-bar commands and the default agent shell tool."""
     file_operations: FileOperations | None = None
+    additional_tools: tuple[AgentTool, ...] = ()
 
 
 class CodingSession:
@@ -744,7 +745,8 @@ class CodingSession:
             )
         )
         tools = _filter_tools(
-            extension_runtime.compose_tools(base_tools), config.allowed_tool_names
+            extension_runtime.compose_tools([*base_tools, *config.additional_tools]),
+            config.allowed_tool_names,
         )
         system = (
             config.system
@@ -752,6 +754,11 @@ class CodingSession:
             else build_system_prompt(
                 BuildSystemPromptOptions(
                     cwd=config.cwd,
+                    workspace_root=(
+                        config.file_operations.workspace_root
+                        if config.file_operations is not None
+                        else None
+                    ),
                     tools=tools,
                     skills=resources.skills,
                     custom_prompt=(
@@ -1279,6 +1286,11 @@ class CodingSession:
         inspection = build_system_prompt_inspection(
             BuildSystemPromptOptions(
                 cwd=self.cwd,
+                workspace_root=(
+                    self._config.file_operations.workspace_root
+                    if self._config.file_operations is not None
+                    else None
+                ),
                 tools=self.tools,
                 skills=self.skills,
                 custom_prompt=(
@@ -2559,7 +2571,8 @@ class CodingSession:
             )
         )
         staged_tools = _filter_tools(
-            staged_runtime.compose_tools(base_tools), self._config.allowed_tool_names
+            staged_runtime.compose_tools([*base_tools, *self._config.additional_tools]),
+            self._config.allowed_tool_names,
         )
         staged_commands = self._config.command_registry or staged_runtime.build_command_registry()
         after_system_prompt_inputs = _system_prompt_resource_signatures(
@@ -2583,6 +2596,11 @@ class CodingSession:
             staged_system = build_system_prompt(
                 BuildSystemPromptOptions(
                     cwd=self._config.cwd,
+                    workspace_root=(
+                        self._config.file_operations.workspace_root
+                        if self._config.file_operations is not None
+                        else None
+                    ),
                     tools=staged_tools,
                     skills=resources.skills,
                     custom_prompt=(
@@ -2885,6 +2903,7 @@ class CodingSession:
                 shell_command_prefix=self._config.shell_command_prefix,
                 terminal_tool=self._config.terminal_tool,
                 file_operations=self._config.file_operations,
+                additional_tools=self._config.additional_tools,
                 skills_enabled=self._config.skills_enabled,
                 allowed_tool_names=self._config.allowed_tool_names,
                 extension_paths=self._config.extension_paths,

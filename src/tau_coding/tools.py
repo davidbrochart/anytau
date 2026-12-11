@@ -40,6 +40,7 @@ from tau_coding.image_processing import (
     process_image,
     unsupported_image_reason,
 )
+from tau_coding.paths import workspace_path
 
 DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024
 DEFAULT_MAX_OUTPUT_LINES = 2_000
@@ -96,6 +97,10 @@ class FileOperations:
     read: ReadOperations
     write_text: Callable[[Path, str], None]
     replace_text: Callable[[Path, Sequence[tuple[str, str]]], tuple[str, str]]
+    workspace_root: Path | None = None
+
+    def display_path(self, path: Path) -> str:
+        return workspace_path(path, self.workspace_root) if self.workspace_root else str(path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +227,7 @@ def create_coding_tools(
             image_support=image_support,
             operations=file_operations.read if file_operations is not None else None,
             resolve_path=file_operations.resolve_path if file_operations is not None else None,
+            display_path=file_operations.display_path if file_operations is not None else str,
         ),
         create_write_tool(cwd=root, operations=file_operations),
         create_edit_tool(cwd=root, operations=file_operations),
@@ -235,6 +241,7 @@ def create_read_tool_definition(
     operations: ReadOperations | None = None,
     image_support: ImageSupportState | None = None,
     resolve_path: Callable[[str], Path] | None = None,
+    display_path: Callable[[Path], str] = str,
 ) -> ToolDefinition:
     """Create a definition for the `read` tool.
 
@@ -265,6 +272,7 @@ def create_read_tool_definition(
             if resolve_path is not None
             else _path_arg(arguments, "path", cwd=root)
         )
+        label = display_path(path)
         offset = _optional_int_arg(arguments, "offset")
         limit = _optional_int_arg(arguments, "limit")
 
@@ -284,7 +292,7 @@ def create_read_tool_definition(
                         f"{format_size(DEFAULT_MAX_SOURCE_IMAGE_BYTES)} processing limit"
                     )
                     return _omitted_image_result(
-                        path=path,
+                        path=label,
                         source_mime_type=image_family,
                         source_bytes=source_size,
                         reason=reason,
@@ -296,7 +304,7 @@ def create_read_tool_definition(
             image_family = detect_image_family_mime_type(data)
             assert image_family is not None
             return _omitted_image_result(
-                path=path,
+                path=label,
                 source_mime_type=image_family,
                 source_bytes=len(data),
                 reason=unsupported_reason,
@@ -306,7 +314,7 @@ def create_read_tool_definition(
         if source_mime_type is not None:
             if image_support is not None and image_support.supported is False:
                 return _omitted_image_result(
-                    path=path,
+                    path=label,
                     source_mime_type=source_mime_type,
                     source_bytes=len(data),
                     reason=(
@@ -317,7 +325,7 @@ def create_read_tool_definition(
                 )
             processed = await anyio.to_thread.run_sync(process_image, data, source_mime_type)
             image_details: dict[str, JSONValue] = {
-                "path": str(path),
+                "path": label,
                 "source_mime_type": source_mime_type,
                 "bytes": len(data),
             }
@@ -369,7 +377,7 @@ def create_read_tool_definition(
 
         truncation = truncate_head(selected)
         start_display = start_line + 1
-        details: dict[str, JSONValue] = {"path": str(path), "truncation": truncation.to_json()}
+        details: dict[str, JSONValue] = {"path": label, "truncation": truncation.to_json()}
 
         if truncation.first_line_exceeds_limit:
             first_line_size = format_size(len(all_lines[start_line].encode()))
@@ -436,7 +444,7 @@ def create_read_tool_definition(
 
 def _omitted_image_result(
     *,
-    path: Path,
+    path: str,
     source_mime_type: str,
     source_bytes: int,
     reason: str,
@@ -446,7 +454,7 @@ def _omitted_image_result(
             TextContent(text=f"Read image file [{source_mime_type}]\n[Image omitted: {reason}.]")
         ],
         details={
-            "path": str(path),
+            "path": path,
             "source_mime_type": source_mime_type,
             "bytes": source_bytes,
         },
@@ -459,6 +467,7 @@ def create_read_tool(
     operations: ReadOperations | None = None,
     image_support: ImageSupportState | None = None,
     resolve_path: Callable[[str], Path] | None = None,
+    display_path: Callable[[Path], str] = str,
 ) -> AgentTool:
     """Create an `AgentTool` for reading UTF-8 text files and supported images."""
     return create_read_tool_definition(
@@ -466,6 +475,7 @@ def create_read_tool(
         operations=operations,
         image_support=image_support,
         resolve_path=resolve_path,
+        display_path=display_path,
     ).to_agent_tool()
 
 
@@ -501,9 +511,10 @@ def create_write_tool_definition(
             else:
                 operations.write_text(path, content)
 
+        label = operations.display_path(path) if operations is not None else str(path)
         return AgentToolResult(
-            content=[TextContent(text=f"Successfully wrote to {path}.")],
-            details={"path": str(path), "characters": len(content)},
+            content=[TextContent(text=f"Successfully wrote to {label}.")],
+            details={"path": label, "characters": len(content)},
         )
 
     return ToolDefinition(
@@ -584,11 +595,12 @@ def create_edit_tool_definition(
                 path.write_text(final_content, encoding="utf-8")
 
         diff_text, first_changed_line = generate_diff_string(base_content, new_content)
-        patch = generate_unified_patch(str(path), base_content, new_content)
+        label = operations.display_path(path) if operations is not None else str(path)
+        patch = generate_unified_patch(label, base_content, new_content)
         return AgentToolResult(
-            content=[TextContent(text=f"Successfully replaced {len(edits)} block(s) in {path}.")],
+            content=[TextContent(text=f"Successfully replaced {len(edits)} block(s) in {label}.")],
             details={
-                "path": str(path),
+                "path": label,
                 "edits": len(edits),
                 "diff": diff_text,
                 "patch": patch,

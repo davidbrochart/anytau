@@ -7,7 +7,7 @@ from pathlib import Path
 
 import anyio
 from anyshell import ShellError
-from anyshell.filesystem import replace_text, resolve_path
+from anyshell.filesystem import format_filesystem_error, replace_text, resolve_path
 from anyshell.presentation import format_value
 from anytext import events
 from anytext.driver import Driver
@@ -27,14 +27,23 @@ def _file_operations(session):
     def logical(path):
         return "/" + path.relative_to(fs.root).as_posix()
 
+    def access(operation, path, *args):
+        try:
+            return operation(path, *args)
+        except OSError as error:
+            reason = (
+                error.strerror if error.filename is not None else format_filesystem_error(error, fs)
+            )
+            raise ShellError(f"{path}: {reason or 'filesystem error'}") from None
+
     def resolve(path):
         native = Path(path)
         if native.is_absolute() and native.is_relative_to(fs.root):
             path = logical(native)
-        return fs.native_path(resolve_path(session.cwd, path))
+        return access(fs.native_path, resolve_path(session.cwd, path))
 
     def size(path):
-        entry_size = fs.stat(logical(path))["size"]
+        entry_size = access(fs.stat, logical(path))["size"]
         if entry_size is None:
             raise IsADirectoryError(logical(path))
         return entry_size
@@ -47,39 +56,47 @@ def _file_operations(session):
             if parent == Path("."):
                 continue
             directory = "/" + parent.as_posix()
-            if not fs.is_dir(directory):
-                fs.mkdir(directory)
-        fs.write_text(logical(path), content)
+            if not access(fs.is_dir, directory):
+                access(fs.mkdir, directory)
+        access(fs.write_text, logical(path), content)
 
     return FileOperations(
         resolve_path=resolve,
+        workspace_root=fs.root,
         read=ReadOperations(
             validate_path=validate_file,
             size_bytes=size,
-            read_bytes=lambda path: fs.read_bytes(logical(path), 0, size(path)),
-            read_prefix=lambda path, count: fs.read_bytes(logical(path), 0, count),
+            read_bytes=lambda path: access(fs.read_bytes, logical(path), 0, size(path)),
+            read_prefix=lambda path, count: access(fs.read_bytes, logical(path), 0, count),
         ),
         write_text=write,
-        replace_text=lambda path, replacements: replace_text(fs, logical(path), replacements),
+        replace_text=lambda path, replacements: access(
+            lambda path, edits: replace_text(fs, path, edits), logical(path), replacements
+        ),
     )
 
 
-def _terminal_tool(execute):
+def _terminal_tool(execute, *, pane_targeting=False):
     from tau_agent.tools import AgentTool
 
     return AgentTool(
         name="anyshell",
         label="AnyShell",
         description=(
-            "Run a command in the active AnyShell session. Returns command output "
-            "and exit status. The working directory and variables persist. "
-            "Use AnyShell commands and Python scripting, not Bash syntax."
+            "Run shell commands in the current workspace. Returns command output "
+            "and exit status. The working directory and variables persist."
+            + (" Use pane_id to run in a different pane." if pane_targeting else "")
         ),
-        prompt_snippet="Run AnyShell commands such as ls, find, grep, and git",
+        prompt_snippet="Run shell commands in the current workspace.",
         parameters={
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "AnyShell command"},
+                **(
+                    {"pane_id": {"type": "integer", "description": "Workspace pane ID"}}
+                    if pane_targeting
+                    else {}
+                ),
                 "timeout": {
                     "type": "number",
                     "description": "Optional timeout in seconds.",

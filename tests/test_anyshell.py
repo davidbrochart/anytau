@@ -308,6 +308,9 @@ async def test_inline_chat(tmp_path, monkeypatch):
         async def stream_response(self, *, model, system, messages, tools, **kwargs):
             calls.append([message.role for message in messages])
             assert model == "test-model"
+            assert str(workspace) not in system
+            assert "Current working directory: /" in system
+            assert "Run shell commands in the current workspace." in system
             assert {tool.name for tool in tools} == {"read", "write", "edit", "anyshell"}
             if len(calls) == 1:
                 commands = ["git init; git status", native, f"!{native}"]
@@ -325,6 +328,20 @@ async def test_inline_chat(tmp_path, monkeypatch):
                         },
                     )
                 )
+                content.append(
+                    ToolCall(
+                        id="read-notes",
+                        name="read",
+                        arguments={"path": "sub/notes.txt", "offset": 1, "limit": 1},
+                    )
+                )
+                content.append(
+                    ToolCall(
+                        id="write-new",
+                        name="write",
+                        arguments={"path": "sub/new.txt", "content": "new"},
+                    )
+                )
                 yield AssistantDoneEvent(
                     reason="toolUse",
                     message=AssistantMessage(content=content, stop_reason="toolUse"),
@@ -333,6 +350,19 @@ async def test_inline_chat(tmp_path, monkeypatch):
             if len(calls) == 2:
                 results = [message for message in messages if message.role == "toolResult"]
                 assert "On branch" in results[0].content[0].text
+                assert all(
+                    str(workspace) not in item.text for result in results for item in result.content
+                )
+                assert any(
+                    item.text == "Successfully wrote to /sub/new.txt."
+                    for result in results
+                    for item in result.content
+                )
+                assert any(
+                    item.text == "Successfully replaced 1 block(s) in /sub/notes.txt."
+                    for result in results
+                    for item in result.content
+                )
                 assert all(
                     "Command exited with code" in result.content[0].text for result in results[1:3]
                 )
@@ -381,8 +411,120 @@ async def test_inline_chat(tmp_path, monkeypatch):
         assert "A reply" in capture.get() and "**" not in capture.get()
         assert output[-1] == "123"
         assert output.count("$ git init; git status") == 1
+        assert "Tau · read sub/notes.txt:1-1" in output
+        assert "Tau · edit sub/notes.txt" in output
+        assert "Tau · write sub/new.txt" in output
         (diff,) = [item for item in output if isinstance(item, anyshell.DiffOutput)]
         assert diff.path == "/sub/notes.txt"
         assert "-before\n+after" in diff.patch
+        assert diff.patch.startswith("--- /sub/notes.txt\n+++ /sub/notes.txt\n")
         assert notes.read_text() == "after\n"
     assert len(providers) == 1 and providers[0].closed
+
+
+@pytest.mark.parametrize("direction", ["left", "right", "up", "down"])
+async def test_inline_chat_splits_pane_and_runs_command_there(tmp_path, monkeypatch, direction):
+    from anyshell.frontend import Shell, ShellApp
+
+    from anytau.anyshell import register
+    from tau_agent import AssistantMessage, ToolCall
+    from tau_agent.provider_events import AssistantDoneEvent
+    from tau_coding import session as tau_session
+    from tau_coding.provider_config import (
+        OpenAICompatibleProviderConfig,
+        ProviderSettings,
+        save_provider_settings,
+    )
+
+    monkeypatch.setenv("TAU_HOME", str(tmp_path / "tau"))
+    provider_config = OpenAICompatibleProviderConfig(
+        name="ovh", models=("test-model",), default_model="test-model"
+    )
+    save_provider_settings(
+        ProviderSettings(
+            default_provider="ovh", providers=(*ProviderSettings().providers, provider_config)
+        )
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shell = anyshell.Session(anyshell.LocalFileSystem(workspace))
+    if not hasattr(shell, "pane_host"):
+        pytest.skip("requires AnyShell workspace controls")
+    register(shell)
+
+    class Provider:
+        async def aclose(self):
+            pass
+
+        async def stream_response(self, *, messages, tools, **kwargs):
+            assert {tool.name for tool in tools} == {"read", "write", "edit", "anyshell", "pane"}
+            results = [message for message in messages if message.role == "toolResult"]
+            if not results:
+                call = ToolCall(
+                    id="split", name="pane", arguments={"action": "split", "direction": direction}
+                )
+            elif len(results) == 1:
+                assert results[0].content[0].text == '{"pane_id": 2}'
+                call = ToolCall(
+                    id="run",
+                    name="anyshell",
+                    arguments={"command": "answer = 42", "pane_id": 2},
+                )
+            elif len(results) == 2:
+                call = ToolCall(
+                    id="focus", name="pane", arguments={"action": "focus", "pane_id": 1}
+                )
+            elif len(results) == 3:
+                assert results[-1].content[0].text == '{"pane_id": 1}'
+                call = ToolCall(
+                    id="unsupported-split",
+                    name="pane",
+                    arguments={"action": "split", "direction": "diagonal"},
+                )
+            else:
+                assert results[-1].is_error
+                yield AssistantDoneEvent(reason="stop", message=AssistantMessage(content="Done"))
+                return
+            yield AssistantDoneEvent(
+                reason="toolUse",
+                message=AssistantMessage(content=[call], stop_reason="toolUse"),
+            )
+
+    monkeypatch.setattr(tau_session, "_create_runtime_provider", lambda *_args, **_kw: Provider())
+    async with ShellApp(shell).run_test(size=(100, 25)) as pilot:
+        await pilot.app.query_one(Shell)._jobs_ready.wait()
+        events = []
+
+        async def emit(event):
+            events.append(event)
+
+        with anyio.fail_after(10):
+            result = await shell.execute(
+                f"? Split {direction}, set answer there, then focus here", emit
+            )
+        assert result.status == 0, events
+        output = [event.value for event in events if event.kind == "output"]
+        assert f'Tau · pane {{"action": "split", "direction": "{direction}"}}' in output
+        assert 'Tau · pane result · {"pane_id": 2}' in output
+        assert 'Tau · pane {"action": "split", "direction": "diagonal"}' in output
+        assert any(
+            isinstance(item, str) and item.startswith("Tau · pane error · ") and "right" in item
+            for item in output
+        ), output
+        host = shell.pane_host
+        assert host.pane_session(2).variables["answer"] == 42
+        assert "answer" not in shell.variables
+        panes = {pane.session: pane.region for pane in pilot.app.query(Shell)}
+        original, new = panes[shell], panes[host.pane_session(2)]
+        if direction == "left":
+            assert new.right <= original.x
+        elif direction == "right":
+            assert original.right <= new.x
+        elif direction == "up":
+            assert new.bottom <= original.y
+        else:
+            assert original.bottom <= new.y
+        assert host.list_panes() == [
+            {"id": 1, "cwd": "/", "focused": True},
+            {"id": 2, "cwd": "/", "focused": False},
+        ]
